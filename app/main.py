@@ -123,8 +123,9 @@ def create_app(
         Route("/r/{ride_id}", ride_routes.share_ride_redirect, methods=["GET"]),
         Route("/manifest.webmanifest", serve_manifest, methods=["GET"]),
         Route("/sw.js", serve_sw, methods=["GET"]),
-        # Auth & Geofence
+        # Auth, Geofence & Cloud State
         Route("/api/auth/config", auth_routes.auth_config, methods=["GET"]),
+        Route("/api/auth/login", auth_routes.snuc_login, methods=["POST"]),
         Route("/auth/microsoft/login", auth_routes.microsoft_login, methods=["GET"]),
         Route("/auth/microsoft/callback", auth_routes.microsoft_callback, methods=["GET"]),
         Route("/api/auth/dev-login", auth_routes.dev_login, methods=["POST"]),
@@ -133,6 +134,9 @@ def create_app(
         Route("/api/me", auth_routes.get_me, methods=["GET"]),
         Route("/api/me", auth_routes.delete_me, methods=["DELETE"]),
         Route("/api/me/alias", auth_routes.update_alias, methods=["PATCH"]),
+        Route("/api/me/phone", auth_routes.update_phone_route, methods=["PATCH"]),
+        Route("/api/me/state", auth_routes.update_cloud_state, methods=["PATCH"]),
+        Route("/api/me/activity", auth_routes.get_my_activity, methods=["GET"]),
         Route("/api/me/data-audit", auth_routes.data_audit, methods=["GET"]),
         # Catalog & Pulse
         Route("/api/catalog", ride_routes.get_catalog, methods=["GET"]),

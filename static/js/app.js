@@ -8,9 +8,12 @@ import { api, RoomSocket } from './api.js';
 import { buildSafetySummary, buildWhatsAppBridge } from './helpers.js';
 
 const STORAGE_KEYS = {
-  CATALOG: 'ridesync_catalog_v6',
-  ROOM: 'ridesync_active_room_v6',
+  CATALOG: 'ridesync_catalog_v7',
+  ROOM: 'ridesync_active_room_v7',
 };
+
+const SNUC_EMAIL_RE = /^[a-zA-Z][a-zA-Z.]*[0-9]{8}@snuchennai\.edu\.in$/i;
+const INDIAN_MOBILE_RE = /^[6-9][0-9]{9}$/;
 
 const CUSTOM_SPOT_VALUE = '__CUSTOM__';
 const RADAR_POLL_MS = 18000;
@@ -246,11 +249,7 @@ function showAuthGate(cfg) {
   $('#auth-view').classList.remove('hidden');
 
   const msBtn = $('#btn-ms-login');
-  const msNote = $('#ms-unconfigured-note');
-  msBtn.classList.toggle('btn-primary', Boolean(cfg.microsoft_auth_configured));
-  msBtn.classList.toggle('btn-ghost', !cfg.microsoft_auth_configured);
-  msNote.classList.toggle('hidden', Boolean(cfg.microsoft_auth_configured));
-  $('#dev-auth-panel').classList.toggle('hidden', !cfg.dev_auth_enabled);
+  if (msBtn) msBtn.classList.toggle('hidden', !cfg?.microsoft_auth_configured);
 }
 
 function showGeoGate() {
@@ -284,6 +283,16 @@ async function enterApp(user, offlineOnly = false) {
   renderUserHeader();
   if (!offlineOnly) {
     await refreshAllData();
+    // Restore cloud-saved tab when no deep link filter was specified
+    const hasDeepFilter = Boolean(state.browseFilters.spot_code || state.browseFilters.ride_id);
+    const savedTab = user.last_active_tab;
+    if (!hasDeepFilter && savedTab && savedTab !== 'browse') {
+      if (savedTab === 'room' && !state.room) {
+        switchTab('browse', { syncCloud: false });
+      } else {
+        switchTab(savedTab, { syncCloud: false });
+      }
+    }
     startRadarPolling();
   }
 }
@@ -447,10 +456,14 @@ function applyBellPreset(presetCode) {
 }
 
 /* ======================== TABS ======================== */
-function switchTab(tabName) {
+function switchTab(tabName, { syncCloud = true } = {}) {
   state.activeTab = tabName;
   $$('.tab-panel').forEach((p) => p.classList.toggle('hidden', p.id !== `tab-${tabName}`));
   $$('.nav-item').forEach((btn) => btn.classList.toggle('active', btn.dataset.tab === tabName));
+  if (syncCloud && state.user && !state.offline) {
+    state.user.last_active_tab = tabName;
+    api.updateCloudState({ last_active_tab: tabName }).catch(() => {});
+  }
   if (tabName === 'browse') { loadPulse(); loadPublicRides(); }
   else if (tabName === 'radar') loadMyRadar();
   else if (tabName === 'room') loadActiveRoom();
@@ -968,13 +981,32 @@ function renderRoomMembers() {
     return `${checkBadge}<span class="tag">Heading</span>`;
   };
 
+  const spotShort = state.room?.spot_short || state.room?.spot_name || 'our trip';
+  const contactButtons = (m) => {
+    if (m.is_me || !m.phone_number) return '';
+    const digits = String(m.phone_number).replace(/\D/g, '');
+    const waText = `Hey ${m.alias}, we matched on RideSync for ${spotShort} from SSN Main Gate!`;
+    return `
+      <div class="member-contact-actions">
+        <a href="tel:${escapeHtml(m.phone_number)}" class="btn btn-ghost btn-xs" title="Call ${escapeHtml(m.alias)}">
+          ${icon('phone', 'xs')}<span>Call</span>
+        </a>
+        <a href="https://wa.me/${escapeHtml(digits)}?text=${encodeURIComponent(waText)}" target="_blank" rel="noopener noreferrer" class="btn btn-secondary btn-xs" title="WhatsApp ${escapeHtml(m.alias)}">
+          ${icon('chat', 'xs')}<span>WhatsApp</span>
+        </a>
+      </div>`;
+  };
+
   $('#room-members-list').innerHTML = members
     .map(
       (m) => `
       <div class="member-row">
-        <div>
-          <strong>${escapeHtml(m.alias)}${m.is_me ? ' (You)' : ''}</strong>
-          <span class="campus-tag">${escapeHtml(m.campus)}</span>
+        <div class="member-info">
+          <div class="member-name-line">
+            <strong>${escapeHtml(m.alias)}${m.is_me ? ' (You)' : ''}</strong>
+            <span class="campus-tag">${escapeHtml(m.campus)}</span>
+          </div>
+          ${contactButtons(m)}
         </div>
         <div class="ride-tags">${statusTag(m)}</div>
       </div>`
@@ -1039,11 +1071,32 @@ async function openAuditModal() {
   $('#audit-geo-status').textContent = exp
     ? `Campus verified until ${formatTime(exp)}`
     : 'Campus location not currently verified';
+  $('#audit-phone-input').value = state.user?.phone_number || '';
+  $('#audit-cloud-status').textContent = (state.user?.current_status || 'IDLE').replace(/_/g, ' ');
+  $('#audit-activity-list').innerHTML = '<div class="hint">Loading activity…</div>';
   $('#audit-json-view').textContent = 'Loading…';
+
   try {
-    $('#audit-json-view').textContent = JSON.stringify(await api.getDataAudit(), null, 2);
+    const [auditData, activityData] = await Promise.all([api.getDataAudit(), api.getMyActivity(20)]);
+    $('#audit-json-view').textContent = JSON.stringify(auditData, null, 2);
+    $('#audit-cloud-status').textContent = (activityData.current_status || 'IDLE').replace(/_/g, ' ');
+    const items = activityData.actions || [];
+    if (!items.length) {
+      $('#audit-activity-list').innerHTML = '<div class="hint">No activity recorded yet.</div>';
+    } else {
+      $('#audit-activity-list').innerHTML = items
+        .map(
+          (a) => `
+          <div class="activity-item">
+            <span class="activity-summary">${escapeHtml(a.summary || a.action_type)}</span>
+            <span class="activity-time">${escapeHtml(formatTime(a.created_at))}</span>
+          </div>`
+        )
+        .join('');
+    }
   } catch (err) {
     $('#audit-json-view').textContent = `Error: ${err.message}`;
+    $('#audit-activity-list').innerHTML = `<div class="hint">Could not load activity.</div>`;
   }
 }
 
@@ -1058,21 +1111,49 @@ function openFlagModal() {
 
 /* ======================== EVENTS ======================== */
 function bindGlobalEvents() {
-  // Dev Sandbox logins
-  $$('[data-dev-email]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      try {
-        const res = await api.devLogin(btn.dataset.devEmail, btn.dataset.devAlias);
-        await handlePostAuth(res.user);
-      } catch (err) { showToast(err.message, 'error'); }
-    });
+  // Primary SNUC Email Regex + Phone Number Login
+  $('#snuc-login-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const errBox = $('#auth-error-banner');
+    errBox.classList.add('hidden');
+
+    const email = $('#login-email').value.trim();
+    const rawPhone = $('#login-phone').value.trim();
+    const alias = $('#login-alias').value.trim();
+
+    if (!SNUC_EMAIL_RE.test(email)) {
+      errBox.textContent = 'Use your SNUC email in the format name<8-digits>@snuchennai.edu.in (e.g. sivasujay26150014@snuchennai.edu.in).';
+      errBox.classList.remove('hidden');
+      return;
+    }
+    const digits = rawPhone.replace(/[\s\-().+]/g, '').replace(/^91(?=\d{10}$)/, '').replace(/^0(?=\d{10}$)/, '');
+    if (!INDIAN_MOBILE_RE.test(digits)) {
+      errBox.textContent = 'Enter a valid 10-digit Indian mobile number (starting with 6-9).';
+      errBox.classList.remove('hidden');
+      return;
+    }
+
+    const btn = $('#btn-snuc-login');
+    btn.disabled = true;
+    try {
+      const res = await api.snucLogin(email, rawPhone, alias);
+      await handlePostAuth(res.user);
+    } catch (err) {
+      errBox.textContent = err.message;
+      errBox.classList.remove('hidden');
+    } finally {
+      btn.disabled = false;
+    }
   });
 
-  $('#dev-login-form').addEventListener('submit', async (e) => {
+  // Update phone number inside My Data modal
+  $('#phone-update-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     try {
-      const res = await api.devLogin($('#dev-email').value.trim(), $('#dev-alias').value.trim());
-      await handlePostAuth(res.user);
+      const res = await api.updatePhone($('#audit-phone-input').value.trim());
+      state.user = res.user;
+      showToast('Mobile number updated');
+      await openAuditModal();
     } catch (err) { showToast(err.message, 'error'); }
   });
 

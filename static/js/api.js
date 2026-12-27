@@ -61,8 +61,13 @@ async function request(path, options = {}) {
 }
 
 export const api = {
-  // 1. Auth & Geofence
+  // 1. Auth, Geofence & Cloud State
   getAuthConfig: () => request('/api/auth/config'),
+  snucLogin: (email, phone, alias) =>
+    request('/api/auth/login', {
+      method: 'POST',
+      body: alias ? { email, phone, alias } : { email, phone },
+    }),
   devLogin: (email, alias) =>
     request('/api/auth/dev-login', {
       method: 'POST',
@@ -77,6 +82,9 @@ export const api = {
   getMe: () => request('/api/me'),
   deleteMe: () => request('/api/me', { method: 'DELETE' }),
   updateAlias: (alias) => request('/api/me/alias', { method: 'PATCH', body: { alias } }),
+  updatePhone: (phone) => request('/api/me/phone', { method: 'PATCH', body: { phone } }),
+  updateCloudState: (payload) => request('/api/me/state', { method: 'PATCH', body: payload }),
+  getMyActivity: (limit = 25) => request('/api/me/activity', { params: { limit } }),
   getDataAudit: () => request('/api/me/data-audit'),
 
   // 2. Catalog & Pulse

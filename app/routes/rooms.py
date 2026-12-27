@@ -52,7 +52,7 @@ async def post_room_message(request: Request) -> JSONResponse:
     if err:
         return err
 
-    antispam.ensure_not_in_account_cooldown(user)
+    antispam.ensure_not_in_account_cooldown(user, get_db(request))
 
     body, json_err = await read_json(request)
     if json_err:
@@ -164,6 +164,20 @@ async def update_roll_call(request: Request) -> JSONResponse:
     if sys_msg:
         await hub.broadcast(room_id, "chat_message", sys_msg)
 
+    status_map = {
+        "HEADING": "IN_RIDE_ROOM",
+        "AT_PICKUP": "AT_GATE",
+        "IN_CAB": "IN_CAB",
+        "DELAYED": "DELAYED",
+    }
+    get_db(request).record_user_action(
+        user["id"],
+        "ROLL_CALL_UPDATED",
+        f"Roll call: {roll_call.replace('_', ' ').title()}",
+        room_id,
+        status=status_map.get(roll_call, "IN_RIDE_ROOM"),
+    )
+
     return JSONResponse({"ok": True, "roll_call": roll_call, "delay_minutes": delay_minutes})
 
 
@@ -212,6 +226,10 @@ async def check_in_member(request: Request) -> JSONResponse:
     )
     if sys_msg:
         await hub.broadcast(room_id, "chat_message", sys_msg)
+
+    get_db(request).record_user_action(
+        user["id"], "CHECKED_IN", "Confirmed Still Going", room_id
+    )
 
     return JSONResponse({"ok": True, "checked_in": True})
 
@@ -306,6 +324,15 @@ async def complete_room(request: Request) -> JSONResponse:
         conn.execute("UPDATE campus_impact SET rides_completed = rides_completed + 1 WHERE id = 1")
 
     db.schedule_room_purge(room_id)
+    for m in members:
+        db.record_user_action(
+            m["user_id"],
+            "ROOM_COMPLETED",
+            "Completed shared ride",
+            room_id,
+            status="TRIP_COMPLETED",
+            last_active_tab="browse",
+        )
     await get_hub(request).broadcast(
         room_id,
         "room_completed",
@@ -421,6 +448,15 @@ async def leave_room(request: Request) -> JSONResponse:
     if sys_msg:
         await hub.broadcast(room_id, "chat_message", sys_msg)
 
+    db.record_user_action(
+        user["id"],
+        "STEPPED_OUT",
+        "Stepped out of Ride Room",
+        room_id,
+        status="IDLE",
+        last_active_tab="browse",
+    )
+
     return JSONResponse(
         {
             "ok": True,
@@ -447,7 +483,10 @@ async def flag_room_member(request: Request) -> JSONResponse:
         return json_error("target_user_id is required.", 400)
 
     room_id = request.path_params["room_id"]
-    result = antispam.record_consensus_flag(get_db(request), user["id"], target_user_id, room_id, reason)
+    db = get_db(request)
+    result = antispam.record_consensus_flag(db, user["id"], target_user_id, room_id, reason)
+    if result.get("recorded"):
+        db.record_user_action(user["id"], "PEER_FLAGGED", f"Flagged peer ({reason})", room_id)
     return JSONResponse(result)
 
 

@@ -44,6 +44,8 @@ _JWKS_TTL_SECONDS = 3600
 _JWKS_MIN_REFRESH_SECONDS = 60
 _GUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _ALIAS_ALLOWED_RE = re.compile(r"[^A-Za-z0-9 _.\-]")
+_SNUC_EMAIL_RE = re.compile(config.SNUC_EMAIL_REGEX, re.IGNORECASE)
+_INDIAN_MOBILE_RE = re.compile(config.INDIAN_MOBILE_REGEX)
 
 _session_signer = URLSafeTimedSerializer(config.SESSION_SECRET, salt="ridesync-session-v1")
 _oauth_signer = URLSafeTimedSerializer(config.SESSION_SECRET, salt="ridesync-oauth-v1")
@@ -52,6 +54,10 @@ _jwks_cache: dict[str, Any] = {"keys": [], "fetched_at": 0.0}
 
 class AuthError(ValueError):
     """Raised for any authentication failure. Message is safe to show to the user."""
+
+    def __init__(self, message: str, status_code: int = 400) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 # ---------------------------------------------------------------------------
@@ -368,6 +374,117 @@ async def exchange_microsoft_code(code: str, oauth_cookie: str, returned_state: 
     return subject_hmac, campus
 
 
+def validate_snuc_email_regex(email: str) -> str:
+    """Validate SNUC institutional email format: name<8-digits>@snuchennai.edu.in."""
+    if not isinstance(email, str):
+        raise AuthError("Enter your SNUC email (name<8-digits>@snuchennai.edu.in).")
+    cleaned = email.strip().lower()
+    if len(cleaned) > 254 or not _SNUC_EMAIL_RE.fullmatch(cleaned):
+        raise AuthError(
+            "Use your SNUC email in the format name<8-digits>@snuchennai.edu.in "
+            "(e.g. sivasujay26150014@snuchennai.edu.in)."
+        )
+    return cleaned
+
+
+def normalize_indian_phone(phone: str) -> tuple[str, str]:
+    """Validate a 10-digit Indian mobile number and return (normalized +91..., phone_hmac)."""
+    if not isinstance(phone, str):
+        raise AuthError("Enter a valid 10-digit Indian mobile number.")
+    digits = re.sub(r"[\s\-().+]", "", phone.strip())
+    if digits.startswith("91") and len(digits) == 12:
+        digits = digits[2:]
+    elif digits.startswith("0") and len(digits) == 11:
+        digits = digits[1:]
+    if not _INDIAN_MOBILE_RE.fullmatch(digits):
+        raise AuthError("Enter a valid 10-digit Indian mobile number (starting with 6-9).")
+    normalized = f"+91{digits}"
+    return normalized, compute_subject_hmac(f"phone:{normalized}")
+
+
+def resolve_snuc_regex_login(
+    db: Database,
+    email: str,
+    phone: str,
+    custom_alias: str | None = None,
+) -> dict:
+    """Sign in or register using SNUC email regex + phone number (no OTP).
+
+    Anti-impersonation: if the email hash already exists with a registered phone_hmac,
+    the submitted phone must match or login is rejected with 403.
+    The raw email is hashed immediately and discarded.
+    """
+    clean_email = validate_snuc_email_regex(email)
+    normalized_phone, phone_hmac = normalize_indian_phone(phone)
+    subject_hmac = compute_subject_hmac(f"snuc:{clean_email}")
+    del clean_email  # Never stored or logged
+
+    try:
+        clean_alias = sanitize_alias(custom_alias)
+    except AuthError:
+        clean_alias = None
+
+    now_iso = iso_now()
+    with db.connection() as conn:
+        existing = conn.execute(
+            "SELECT * FROM anon_users WHERE subject_hmac = ?", (subject_hmac,)
+        ).fetchone()
+        if existing:
+            stored_phone_hmac = existing["phone_hmac"]
+            if stored_phone_hmac and not hmac.compare_digest(stored_phone_hmac, phone_hmac):
+                raise AuthError(
+                    "This SNUC email is already registered with a different phone number.",
+                    status_code=403,
+                )
+            new_alias = clean_alias or existing["alias"]
+            conn.execute(
+                """
+                UPDATE anon_users
+                SET phone_number = ?, phone_hmac = ?, alias = ?, last_seen_at = ?
+                WHERE id = ?
+                """,
+                (normalized_phone, phone_hmac, new_alias, now_iso, existing["id"]),
+            )
+            row = conn.execute("SELECT * FROM anon_users WHERE id = ?", (existing["id"],)).fetchone()
+            return dict(row)
+
+        user_id = generate_id("u")
+        conn.execute(
+            """
+            INSERT INTO anon_users (
+                id, subject_hmac, campus, alias, phone_number, phone_hmac,
+                current_status, last_active_tab, last_seen_at, created_at
+            )
+            VALUES (?, ?, 'SNUC', ?, ?, ?, 'IDLE', 'browse', ?, ?)
+            """,
+            (
+                user_id,
+                subject_hmac,
+                clean_alias or generate_default_alias(),
+                normalized_phone,
+                phone_hmac,
+                now_iso,
+                now_iso,
+            ),
+        )
+        row = conn.execute("SELECT * FROM anon_users WHERE id = ?", (user_id,)).fetchone()
+        return dict(row)
+
+
+def update_phone(db: Database, user_id: str, phone: str) -> dict:
+    """Validate & update a signed-in user's phone number."""
+    normalized_phone, phone_hmac = normalize_indian_phone(phone)
+    with db.connection() as conn:
+        conn.execute(
+            "UPDATE anon_users SET phone_number = ?, phone_hmac = ?, last_seen_at = ? WHERE id = ?",
+            (normalized_phone, phone_hmac, iso_now(), user_id),
+        )
+        row = conn.execute("SELECT * FROM anon_users WHERE id = ?", (user_id,)).fetchone()
+    if not row:
+        raise AuthError("User not found.", status_code=404)
+    return dict(row)
+
+
 # ---------------------------------------------------------------------------
 # Dev Campus Sandbox (only when Microsoft auth is NOT configured)
 # ---------------------------------------------------------------------------
@@ -632,21 +749,26 @@ def build_data_audit_payload(db: Database, user: dict) -> dict:
             "flags_you_filed": conn.execute(
                 "SELECT COUNT(*) FROM abuse_flags WHERE reporter_user_id = ?", (u["id"],)
             ).fetchone()[0],
+            "actions_logged": conn.execute(
+                "SELECT COUNT(*) FROM user_actions WHERE user_id = ?", (u["id"],)
+            ).fetchone()[0],
         }
 
     return {
         "privacy_guarantee": {
             "email_stored": False,
             "real_name_stored": False,
-            "phone_number_stored": False,
+            "phone_number_stored": bool(u.get("phone_number")),
+            "phone_sharing_scope": "Shared ONLY inside an accepted Ride Room (never on Public Board or Radar)",
             "gps_location_stored": False,
             "geofence_check": (
                 f"One-time ping within {config.CAMPUS_GEOFENCE_RADIUS_M}m; "
                 "coordinates discarded immediately"
             ),
-            "microsoft_tokens_stored": False,
+            "cloud_state_saved": True,
+            "action_log_ttl": f"Auto-deleted after {config.ACTION_LOG_RETENTION_DAYS} days (or instantly on Delete Account)",
             "microsoft_graph_access": f"NONE ({OIDC_SCOPE} only)",
-            "identity": "HMAC-SHA256(Microsoft tenant+object id, server pepper) — irreversible",
+            "identity": "HMAC-SHA256(SNUC email, server pepper) — irreversible",
             "ride_ttl": f"Rides/beacons hard-deleted within {config.RIDE_MAX_TTL_HOURS}h",
             "message_ttl": f"Auto-deleted {config.POST_TRIP_PURGE_HOURS}h after trip",
             "abuse_flag_ttl": f"Deleted after {config.CONSENSUS_FLAG_WINDOW_DAYS} days",
@@ -656,6 +778,10 @@ def build_data_audit_payload(db: Database, user: dict) -> dict:
             "subject_hmac_preview": f"{u['subject_hmac'][:12]}... (irreversible SHA-256 HMAC)",
             "campus": u["campus"],
             "alias": u["alias"],
+            "phone_number": u.get("phone_number"),
+            "current_status": u.get("current_status", "IDLE"),
+            "last_active_tab": u.get("last_active_tab", "browse"),
+            "last_seen_at": u.get("last_seen_at"),
             "completed_rides": u["completed_rides"],
             "spam_strikes": u["spam_strikes"],
             "cooldown_until": u.get("cooldown_until"),

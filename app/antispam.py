@@ -71,15 +71,34 @@ def _fmt_wait(until: datetime, now: datetime) -> str:
 # ---------------------------------------------------------------------------
 
 
-def ensure_not_in_account_cooldown(user: dict) -> None:
-    """Block posting/requesting while a consensus or late-cancel cooldown is active."""
-    cd = parse_iso(user.get("cooldown_until"))
+def ensure_not_in_account_cooldown(user: dict, db: Database | None = None) -> None:
+    """Block posting/requesting while a consensus or late-cancel cooldown is active.
+
+    Dual-hash check: when `db` is provided and `user` has a `phone_hmac`, also checks
+    whether any account sharing that phone hash is currently in cooldown so banned
+    users cannot bypass penalties by typing a different 8-digit roll number.
+    """
     now = utcnow()
+    cd = parse_iso(user.get("cooldown_until"))
     if cd and cd > now:
         raise AntiSpamError(
-            f"Your anonymous account is in a temporary anti-spam cooldown ({_fmt_wait(cd, now)} remaining).",
+            f"Your account is in a temporary anti-spam cooldown ({_fmt_wait(cd, now)} remaining).",
             status_code=429,
         )
+    phone_hmac = user.get("phone_hmac")
+    if db is not None and phone_hmac:
+        with db.connection() as conn:
+            rows = conn.execute(
+                "SELECT cooldown_until FROM anon_users WHERE phone_hmac = ? AND cooldown_until IS NOT NULL",
+                (phone_hmac,),
+            ).fetchall()
+        for row in rows:
+            other_cd = parse_iso(row["cooldown_until"])
+            if other_cd and other_cd > now:
+                raise AntiSpamError(
+                    f"This phone number is in a temporary anti-spam cooldown ({_fmt_wait(other_cd, now)} remaining).",
+                    status_code=429,
+                )
 
 
 # ---------------------------------------------------------------------------

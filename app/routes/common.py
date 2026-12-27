@@ -68,6 +68,10 @@ def user_summary(user: dict[str, Any]) -> dict[str, Any]:
         "id": user["id"],
         "campus": user["campus"],
         "alias": user["alias"],
+        "phone_number": user.get("phone_number"),
+        "current_status": user.get("current_status") or "IDLE",
+        "last_active_tab": user.get("last_active_tab") or "browse",
+        "last_seen_at": user.get("last_seen_at"),
         "completed_rides": int(user["completed_rides"]),
         "spam_strikes": int(user["spam_strikes"]),
         "cooldown_until": user.get("cooldown_until"),
@@ -209,7 +213,7 @@ def build_room_detail(conn: Any, room_row: dict[str, Any], viewer_id: str) -> di
     ).fetchone()
     member_rows = conn.execute(
         """
-        SELECT rm.*, u.alias, u.campus, u.completed_rides
+        SELECT rm.*, u.alias, u.campus, u.completed_rides, u.phone_number
         FROM room_members rm
         JOIN anon_users u ON u.id = rm.user_id
         WHERE rm.room_id = ?
@@ -249,6 +253,7 @@ def build_room_detail(conn: Any, room_row: dict[str, Any], viewer_id: str) -> di
                 "user_id": m["user_id"],
                 "alias": m["alias"],
                 "campus": m["campus"],
+                "phone_number": m.get("phone_number"),
                 "completed_rides": int(m["completed_rides"]),
                 "role": m["role"],
                 "party_size": party,

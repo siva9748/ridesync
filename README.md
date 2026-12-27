@@ -8,9 +8,12 @@ A zero-PII, mobile-first Progressive Web App (PWA) for **SSN College of Engineer
 
 ## Key Features & Privacy Guarantees
 
-1. **Zero-PII Microsoft Entra ID OIDC (`openid email` ONLY)**
-   - Verifies `@snuchennai.edu.in` / `@ssn.edu.in` with PKCE (`S256`), CSRF `state`, `nonce`, RS256 JWKS signature, and `iss`/`tid` checks (rejecting personal Microsoft consumer accounts).
-   - Stores only an irreversible `HMAC-SHA256("ms:<tid>:<oid>", APP_SECRET_PEPPER)` hash + campus tag + user-chosen alias. Raw email, name, and tokens are discarded immediately.
+1. **SNUC Email Format + Phone Number Sign-In (No OTP / No Azure Consent Block)**
+   - Validates institutional format `name<8-digits>@snuchennai.edu.in` via regex (`^[a-zA-Z][a-zA-Z.]*[0-9]{8}@snuchennai\.edu\.in$`) alongside a 10-digit Indian mobile number (`+91...`).
+   - Raw email is immediately hashed with `HMAC-SHA256` and discarded (never persisted).
+   - **Anti-Impersonation:** Returning sign-ins must match the registered **Email + Phone Number**; anti-spam cooldowns apply across both email hash and phone hash.
+   - **Scoped Phone Sharing:** Phone numbers are **never** shown on Public Board or Radar — they are revealed **only inside an accepted Ride Room** with 1-tap **Call** & **WhatsApp** buttons.
+   - *(The earlier Microsoft Entra ID OIDC release is preserved at git tag `v0.1`, and Entra OIDC routes remain dormant if configured in `.env`.)*
 2. **One-Time Campus Geofence Verification (Zero Stored GPS)**
    - After sign-in, users run a single Haversine check (`POST /api/auth/verify-location`) confirming they are within **1.5 km** of SSN/SNUC Kalavakkam (with `<= 500m` accuracy).
    - Coordinates are discarded immediately after checking—only the `geofence_verified_at` timestamp is stored (valid **12h**, auto-cleared by `purge_expired()`).
@@ -26,9 +29,10 @@ A zero-PII, mobile-first Progressive Web App (PWA) for **SSN College of Engineer
    - **Auto-polling Radar**: Refreshes every 18s when visible (`visibilitychange`) with optional Browser Notification alerts.
    - **Shareable Links**: WhatsApp bridge shares `/r/<ride_id>` (public) or `/?spot=<CODE>` (beacon).
    - **Active Ride Room**: Full-screen **Visual Gate Handshake**, **Pre-departure "Still Going?" Check-In** (`<= 30m` before departure), 4-state live WebSocket **Roll-Call** (`Heading`, `At Gate`, `In Cab`, `+20m Delay`), ephemeral chat (URL/email/phone blocked, 10 msgs/min), and **Safety Share** (optional cab plate + Copy/WhatsApp summary).
-5. **Transparency & Control**
-   - **My Data (`GET /api/me/data-audit`)**: Inspect exact stored zero-PII JSON + geofence expiry + quick **Re-verify** button.
-   - **Delete My Account & Data (`DELETE /api/me`)**: One-tap erasure cascading rides, requests, memberships, and flags immediately.
+5. **Cloud Save, Transparency & Control**
+   - **Cloud State & Action Log (EC2 SQLite):** Saves each user's live `current_status`, `last_active_tab`, and a 14-day structured action timeline (`GET /api/me/activity`) so refreshes and new devices restore seamlessly.
+   - **My Data (`GET /api/me/data-audit`):** Inspect exact stored SQLite JSON, edit mobile number (`PATCH /api/me/phone`), view Recent Activity, and check geofence expiry + **Re-verify**.
+   - **Delete My Account & Data (`DELETE /api/me`):** One-tap erasure cascading phone number, action log, rides, requests, memberships, and flags immediately.
 6. **Hard TTL Auto-Purge, Anti-Spam & Security Headers**
    - Rides hard-expire within **24h**; rooms/messages wipe **6h post-trip** (30m after completion).
    - Starlette middleware sets `Content-Security-Policy` (self + `ws:`/`wss:`), `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`.

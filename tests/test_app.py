@@ -671,7 +671,7 @@ class CarpoolPWATestSuite(unittest.TestCase):
         sw = client.get("/sw.js")
         self.assertEqual(sw.status_code, 200)
         self.assertEqual(sw.headers.get("service-worker-allowed"), "/")
-        self.assertIn("ridesync-shell-v6", sw.text)
+        self.assertIn("ridesync-shell-v7", sw.text)
         self.assertIn("helpers.js", sw.text)
 
         for asset in (
@@ -770,6 +770,142 @@ class CarpoolPWATestSuite(unittest.TestCase):
         req_id = b.post(f"/api/rides/{ride_id}/request", json={}).json()["request"]["id"]
         acc = a.post(f"/api/requests/{req_id}/respond", json={"action": "ACCEPT"})
         self.assertEqual(acc.status_code, 200, acc.text)
+
+    # ------------------------------------------------------------------
+    # 10. v2: SNUC Email Regex, Phone Privacy, Anti-Impersonation & Cloud Save
+    # ------------------------------------------------------------------
+
+    def test_v2_snuc_regex_login_anti_impersonation_and_phone_privacy(self) -> None:
+        a = TestClient(self.app)
+        b = TestClient(self.app)
+        c = TestClient(self.app)
+
+        # Invalid email formats rejected
+        for bad_email in (
+            "sivasujay@snuchennai.edu.in",        # missing 8 digits
+            "sivasujay1234567@snuchennai.edu.in", # only 7 digits
+            "sivasujay123456789@snuchennai.edu.in", # 9 digits
+            "26150014@snuchennai.edu.in",         # missing name prefix
+            "sivasujay26150014@gmail.com",        # wrong domain
+            "sivasujay26150014@ssn.edu.in",       # non-SNUC domain
+        ):
+            r = a.post("/api/auth/login", json={"email": bad_email, "phone": "9876543210"})
+            self.assertEqual(r.status_code, 400, bad_email)
+
+        # Invalid phone rejected
+        self.assertEqual(
+            a.post("/api/auth/login", json={"email": "siva26150014@snuchennai.edu.in", "phone": "12345"}).status_code,
+            400,
+        )
+
+        # Valid SNUC regex + 10-digit phone succeeds (and email is never stored in DB)
+        login_a = a.post(
+            "/api/auth/login",
+            json={"email": "siva.sujay26150014@snuchennai.edu.in", "phone": "9876543210", "alias": "Siva"},
+        )
+        self.assertEqual(login_a.status_code, 200, login_a.text)
+        self.assertEqual(login_a.json()["user"]["phone_number"], "+919876543210")
+
+        # Anti-impersonation: same email with different phone -> 403
+        impostor = TestClient(self.app)
+        imp_res = impostor.post(
+            "/api/auth/login",
+            json={"email": "siva.sujay26150014@snuchennai.edu.in", "phone": "9123456789"},
+        )
+        self.assertEqual(imp_res.status_code, 403)
+        self.assertNotIn("9876543210", imp_res.text)
+
+        # Returning login with matching phone -> 200
+        self.assertEqual(
+            impostor.post(
+                "/api/auth/login",
+                json={"email": "siva.sujay26150014@snuchennai.edu.in", "phone": "+91 98765-43210"},
+            ).status_code,
+            200,
+        )
+
+        # Sign in B and verify campus geofence for both A and B
+        self.assertEqual(
+            b.post(
+                "/api/auth/login",
+                json={"email": "priya26150099@snuchennai.edu.in", "phone": "9888877777", "alias": "Priya"},
+            ).status_code,
+            200,
+        )
+        for cli in (a, b):
+            self.assertEqual(
+                cli.post("/api/auth/verify-location", json={"lat": 12.752, "lng": 80.1973, "accuracy": 25}).status_code,
+                200,
+            )
+
+        # A posts a public ride — phone number MUST NOT appear on Public Board or Radar
+        ws, we = self._window(60, 30)
+        ride_id = a.post(
+            "/api/rides",
+            json={"visibility": "PUBLIC_BOARD", "spot_code": "AIRPORT", "window_start": ws, "window_end": we},
+        ).json()["ride"]["id"]
+
+        pub = b.get("/api/rides/public").text
+        self.assertNotIn("9876543210", pub)
+
+        # B requests seat -> still not in B's Radar
+        req_id = b.post(f"/api/rides/{ride_id}/request", json={}).json()["request"]["id"]
+        self.assertNotIn("9876543210", b.get("/api/rides/mine").text)
+
+        # A accepts -> Ride Room exposes phone numbers to accepted co-riders ONLY
+        self.assertEqual(a.post(f"/api/requests/{req_id}/respond", json={"action": "ACCEPT"}).status_code, 200)
+        room_b = b.get("/api/rooms/active").json()["room"]
+        member_phones = {m["alias"]: m["phone_number"] for m in room_b["members"]}
+        self.assertEqual(member_phones.get("Siva"), "+919876543210")
+        self.assertEqual(member_phones.get("Priya"), "+919888877777")
+
+        # Raw email still never persisted in SQLite
+        with self.db.connection() as conn:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        raw_bytes = self.db_path.read_bytes()
+        self.assertNotIn(b"siva.sujay26150014@snuchennai.edu.in", raw_bytes)
+
+        # Cloud state & action log saved and retrievable
+        self.assertEqual(b.patch("/api/me/state", json={"last_active_tab": "room"}).status_code, 200)
+        self.assertEqual(b.get("/api/me").json()["user"]["last_active_tab"], "room")
+        act = b.get("/api/me/activity").json()
+        self.assertEqual(act["current_status"], "IN_RIDE_ROOM")
+        action_types = {item["action_type"] for item in act["actions"]}
+        self.assertIn("SIGN_IN", action_types)
+        self.assertIn("GEOFENCE_VERIFIED", action_types)
+        self.assertIn("JOINED_ROOM", action_types)
+
+        # Update phone works
+        upd = b.patch("/api/me/phone", json={"phone": "9777766666"})
+        self.assertEqual(upd.status_code, 200)
+        self.assertEqual(upd.json()["user"]["phone_number"], "+919777766666")
+
+        # Dual-hash anti-spam: put Siva's phone in cooldown -> new roll number with same phone is blocked
+        future_cd = (datetime.now(timezone.utc) + timedelta(hours=12)).isoformat()
+        with self.db.connection() as conn:
+            conn.execute("UPDATE anon_users SET cooldown_until = ? WHERE alias = 'Siva'", (future_cd,))
+        self.assertEqual(
+            c.post(
+                "/api/auth/login",
+                json={"email": "other26150123@snuchennai.edu.in", "phone": "9876543210"},
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            c.post("/api/auth/verify-location", json={"lat": 12.752, "lng": 80.1973, "accuracy": 25}).status_code,
+            200,
+        )
+        blocked = c.post(
+            "/api/rides",
+            json={"visibility": "PUBLIC_BOARD", "spot_code": "AIRPORT", "window_start": ws, "window_end": we},
+        )
+        self.assertEqual(blocked.status_code, 429)
+
+        # DELETE /api/me wipes user, phone, and user_actions
+        b_id = b.get("/api/me").json()["user"]["id"]
+        self.assertEqual(b.delete("/api/me").status_code, 200)
+        with self.db.connection() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM user_actions WHERE user_id = ?", (b_id,)).fetchone()[0], 0)
 
 
 if __name__ == "__main__":

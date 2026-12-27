@@ -128,7 +128,8 @@ async def create_ride(request: Request) -> JSONResponse:
     if geo_err:
         return geo_err
 
-    antispam.ensure_not_in_account_cooldown(user)
+    db = get_db(request)
+    antispam.ensure_not_in_account_cooldown(user, db)
 
     body, json_err = await read_json(request)
     if json_err:
@@ -233,7 +234,6 @@ async def create_ride(request: Request) -> JSONResponse:
     if parse_iso(expires_iso) <= now:
         expires_iso = (now + timedelta(minutes=30)).isoformat()
 
-    db = get_db(request)
     with db.connection() as conn:
         active_room = check_user_active_room(conn, user["id"])
         if active_room and (active_room["my_role"] == "MEMBER" or int(active_room["member_count"]) >= 2):
@@ -312,9 +312,20 @@ async def create_ride(request: Request) -> JSONResponse:
             ).fetchone()
         )
 
+    ride_card = matching.enrich_ride_card(created, viewer_id=user["id"])
+    vis_label = "Private Beacon" if visibility == "PRIVATE_BEACON" else "Public Ride"
+    db.record_user_action(
+        user["id"],
+        "RIDE_POSTED",
+        f"Posted {vis_label} to {ride_card['spot_short']}",
+        ride_id,
+        status="BEACON_ACTIVE" if visibility == "PRIVATE_BEACON" else "PUBLIC_RIDE_ACTIVE",
+        last_active_tab="radar",
+    )
+
     return JSONResponse(
         {
-            "ride": matching.enrich_ride_card(created, viewer_id=user["id"]),
+            "ride": ride_card,
             "replaced_previous": replaced_previous,
         },
         status_code=201,
@@ -529,6 +540,14 @@ async def delete_ride(request: Request) -> JSONResponse:
         broadcast_payload["graceful"] = cancel_result["graceful"]
         await hub.broadcast(broadcast_room_id, "member_left", broadcast_payload)
 
+    db.record_user_action(
+        user["id"],
+        "RIDE_CANCELLED",
+        cancel_result["message"],
+        ride_id,
+        status="IDLE",
+    )
+
     return JSONResponse(
         {
             "ok": True,
@@ -548,10 +567,9 @@ async def create_join_request(request: Request) -> JSONResponse:
     if geo_err:
         return geo_err
 
-    antispam.ensure_not_in_account_cooldown(user)
-
     ride_id = request.path_params["ride_id"]
     db = get_db(request)
+    antispam.ensure_not_in_account_cooldown(user, db)
     antispam.check_pending_join_request_limit(db, user["id"], ride_id=ride_id)
 
     body, json_err = await read_json(request)
@@ -672,6 +690,13 @@ async def create_join_request(request: Request) -> JSONResponse:
         )
         view = fetch_join_request_view(conn, req_id)
 
+    db.record_user_action(
+        user["id"],
+        "REQUEST_SENT",
+        f"Sent {request_type.replace('_', ' ').title()} request",
+        req_id,
+        status="REQUEST_PENDING",
+    )
     return JSONResponse({"request": view}, status_code=201)
 
 
@@ -721,6 +746,10 @@ async def respond_join_request(request: Request) -> JSONResponse:
 
         if action == "DECLINE":
             conn.execute("UPDATE join_requests SET status = 'DECLINED' WHERE id = ?", (req_id,))
+            conn.commit()
+            db.record_user_action(
+                user["id"], "REQUEST_DECLINED", f"Declined request from {req['requester_alias']}", req_id
+            )
             return JSONResponse({"ok": True, "status": "DECLINED", "room_id": None})
 
         if ride["status"] != "ACTIVE" or ride["expires_at"] <= now_iso:
@@ -913,6 +942,23 @@ async def respond_join_request(request: Request) -> JSONResponse:
         await hub.broadcast(ws_event[0], ws_event[1], ws_event[2])
     if ws_sys_msg:
         await hub.broadcast(ws_sys_msg[0], "chat_message", ws_sys_msg[1])
+
+    db.record_user_action(
+        user["id"],
+        "REQUEST_ACCEPTED",
+        f"Accepted {req['requester_alias']} into Ride Room",
+        room_id,
+        status="IN_RIDE_ROOM",
+        last_active_tab="room",
+    )
+    db.record_user_action(
+        req["requester_id"],
+        "JOINED_ROOM",
+        "Joined active Ride Room",
+        room_id,
+        status="IN_RIDE_ROOM",
+        last_active_tab="room",
+    )
 
     return JSONResponse({"ok": True, "status": "ACCEPTED", "room_id": room_id})
 

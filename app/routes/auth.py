@@ -23,6 +23,8 @@ async def auth_config(request: Request) -> JSONResponse:
     user = auth.get_current_user(request, get_db(request))
     return JSONResponse(
         {
+            "regex_login_enabled": True,
+            "snuc_email_hint": "name<8-digits>@snuchennai.edu.in",
             "microsoft_auth_configured": config.MICROSOFT_AUTH_CONFIGURED,
             "dev_auth_enabled": config.ENABLE_DEV_AUTH,
             "allowed_domains": list(config.ALLOWED_DOMAINS),
@@ -38,6 +40,41 @@ async def auth_config(request: Request) -> JSONResponse:
             "user": user_summary(user) if user else None,
         }
     )
+
+
+async def snuc_login(request: Request) -> JSONResponse:
+    """Primary login: SNUC email regex (name<8-digits>@snuchennai.edu.in) + 10-digit phone."""
+    body, err = await read_json(request)
+    if err:
+        return err
+
+    raw_email = str(body.get("email") or "").strip()
+    raw_phone = str(body.get("phone") or "").strip()
+    raw_alias = body.get("alias")
+    clean_alias: str | None = None
+    if raw_alias is not None and str(raw_alias).strip():
+        try:
+            clean_alias = validate_alias(str(raw_alias))
+        except ValueError as exc:
+            return json_error(str(exc), 400)
+
+    db = get_db(request)
+    try:
+        user = auth.resolve_snuc_regex_login(db, raw_email, raw_phone, custom_alias=clean_alias)
+    except auth.AuthError as exc:
+        return json_error(str(exc), exc.status_code)
+    finally:
+        del raw_email
+
+    db.record_user_action(user["id"], "SIGN_IN", "Signed in with SNUC email & phone")
+    with db.connection() as conn:
+        fresh = conn.execute("SELECT * FROM anon_users WHERE id = ?", (user["id"],)).fetchone()
+        if fresh:
+            user = dict(fresh)
+
+    resp = JSONResponse({"user": user_summary(user)}, status_code=200)
+    auth.set_session_cookie(resp, user["id"])
+    return resp
 
 
 async def verify_location(request: Request) -> JSONResponse:
@@ -77,6 +114,9 @@ async def verify_location(request: Request) -> JSONResponse:
     finally:
         del lat, lng, accuracy_m
 
+    get_db(request).record_user_action(
+        user["id"], "GEOFENCE_VERIFIED", "Verified on SSN/SNUC campus geofence"
+    )
     return JSONResponse(
         {
             "verified": True,
@@ -195,6 +235,71 @@ async def update_alias(request: Request) -> JSONResponse:
         updated = dict(conn.execute("SELECT * FROM anon_users WHERE id = ?", (user["id"],)).fetchone())
 
     return JSONResponse({"user": user_summary(updated)})
+
+
+async def update_phone_route(request: Request) -> JSONResponse:
+    user, err = require_user(request)
+    if err:
+        return err
+
+    body, json_err = await read_json(request)
+    if json_err:
+        return json_err
+
+    db = get_db(request)
+    try:
+        updated = auth.update_phone(db, user["id"], str(body.get("phone") or ""))
+    except auth.AuthError as exc:
+        return json_error(str(exc), exc.status_code)
+
+    db.record_user_action(user["id"], "PHONE_UPDATED", "Updated mobile number")
+    return JSONResponse({"user": user_summary(updated)})
+
+
+async def update_cloud_state(request: Request) -> JSONResponse:
+    """Save the user's current active tab / live status to EC2 SQLite."""
+    user, err = require_user(request)
+    if err:
+        return err
+
+    body, json_err = await read_json(request)
+    if json_err:
+        return json_err
+
+    tab = body.get("last_active_tab")
+    if tab is not None:
+        tab = str(tab).strip().lower()
+        if tab not in config.VALID_TABS:
+            return json_error(f"Invalid last_active_tab. Choose one of {', '.join(config.VALID_TABS)}.", 400)
+
+    status = body.get("current_status")
+    if status is not None:
+        status = str(status).strip().upper()[:32]
+
+    state = get_db(request).update_user_cloud_state(user["id"], status=status, last_active_tab=tab)
+    return JSONResponse({"state": state})
+
+
+async def get_my_activity(request: Request) -> JSONResponse:
+    """Return the user's cloud-saved status and recent action timeline."""
+    user, err = require_user(request)
+    if err:
+        return err
+
+    try:
+        limit = int(request.query_params.get("limit") or config.ACTION_LOG_MAX_RETURN)
+    except ValueError:
+        limit = config.ACTION_LOG_MAX_RETURN
+
+    actions = get_db(request).list_user_actions(user["id"], limit=limit)
+    return JSONResponse(
+        {
+            "current_status": user.get("current_status") or "IDLE",
+            "last_active_tab": user.get("last_active_tab") or "browse",
+            "last_seen_at": user.get("last_seen_at"),
+            "actions": actions,
+        }
+    )
 
 
 async def data_audit(request: Request) -> JSONResponse:

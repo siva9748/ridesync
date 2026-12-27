@@ -76,6 +76,11 @@ CREATE TABLE IF NOT EXISTS anon_users (
     subject_hmac TEXT UNIQUE NOT NULL,
     campus TEXT NOT NULL,
     alias TEXT NOT NULL,
+    phone_number TEXT,
+    phone_hmac TEXT,
+    current_status TEXT NOT NULL DEFAULT 'IDLE',
+    last_active_tab TEXT NOT NULL DEFAULT 'browse',
+    last_seen_at TEXT,
     completed_rides INTEGER NOT NULL DEFAULT 0,
     spam_strikes INTEGER NOT NULL DEFAULT 0,
     cooldown_until TEXT,
@@ -88,6 +93,15 @@ CREATE TABLE IF NOT EXISTS anon_users (
     last_spot_code TEXT,
     last_spot_at TEXT,
     geofence_verified_at TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS user_actions (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES anon_users(id) ON DELETE CASCADE,
+    action_type TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    target_id TEXT,
     created_at TEXT NOT NULL
 );
 
@@ -209,6 +223,7 @@ CREATE INDEX IF NOT EXISTS idx_messages_expires ON ephemeral_messages(expires_at
 CREATE INDEX IF NOT EXISTS idx_join_req_ride ON join_requests(ride_id, status);
 CREATE INDEX IF NOT EXISTS idx_join_req_requester ON join_requests(requester_id, status);
 CREATE INDEX IF NOT EXISTS idx_flags_target ON abuse_flags(target_user_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_user_actions_user ON user_actions(user_id, created_at DESC);
 """
 
 # Created separately so legacy DBs with duplicate rows do not abort startup.
@@ -220,11 +235,18 @@ UNIQUE_INDEXES_SQL = (
     # state is allowed at schema level (antispam blocks re-requests after DECLINE).
     "CREATE UNIQUE INDEX IF NOT EXISTS uq_one_pending_request "
     "ON join_requests(ride_id, requester_id) WHERE status = 'PENDING'",
+    # Fast dual-hash cooldown lookup by phone_hmac (created after _migrate adds phone_hmac).
+    "CREATE INDEX IF NOT EXISTS idx_anon_users_phone_hmac ON anon_users(phone_hmac)",
 )
 
 # Columns added after v1 — applied to pre-existing DB files via ALTER TABLE.
 _MIGRATION_COLUMNS = {
     "anon_users": (
+        ("phone_number", "TEXT"),
+        ("phone_hmac", "TEXT"),
+        ("current_status", "TEXT NOT NULL DEFAULT 'IDLE'"),
+        ("last_active_tab", "TEXT NOT NULL DEFAULT 'browse'"),
+        ("last_seen_at", "TEXT"),
         ("last_strike_at", "TEXT"),
         ("late_cancels", "INTEGER NOT NULL DEFAULT 0"),
         ("late_cancel_window_start", "TEXT"),
@@ -468,6 +490,89 @@ class Database:
             finally:
                 conn.execute("PRAGMA foreign_keys = ON;")
 
+    def record_user_action(
+        self,
+        user_id: str,
+        action_type: str,
+        summary: str = "",
+        target_id: str | None = None,
+        *,
+        status: str | None = None,
+        last_active_tab: str | None = None,
+    ) -> dict:
+        """Append a cloud-saved user action and optionally update live cloud status/tab."""
+        now_iso = iso_now()
+        action_id = generate_id("act")
+        clean_type = str(action_type or "EVENT").strip().upper()[:40]
+        clean_summary = str(summary or "").strip()[:180]
+        with self.connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO user_actions (id, user_id, action_type, summary, target_id, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (action_id, user_id, clean_type, clean_summary, target_id, now_iso),
+            )
+            updates = ["last_seen_at = ?"]
+            params: list = [now_iso]
+            if status:
+                updates.append("current_status = ?")
+                params.append(str(status).strip().upper()[:32])
+            if last_active_tab and last_active_tab in config.VALID_TABS:
+                updates.append("last_active_tab = ?")
+                params.append(last_active_tab)
+            params.append(user_id)
+            conn.execute(f"UPDATE anon_users SET {', '.join(updates)} WHERE id = ?", params)
+        return {
+            "id": action_id,
+            "action_type": clean_type,
+            "summary": clean_summary,
+            "target_id": target_id,
+            "created_at": now_iso,
+        }
+
+    def update_user_cloud_state(
+        self,
+        user_id: str,
+        *,
+        status: str | None = None,
+        last_active_tab: str | None = None,
+    ) -> dict | None:
+        """Persist the user's latest live status and/or active tab to EC2 SQLite."""
+        now_iso = iso_now()
+        updates = ["last_seen_at = ?"]
+        params: list = [now_iso]
+        if status:
+            updates.append("current_status = ?")
+            params.append(str(status).strip().upper()[:32])
+        if last_active_tab and last_active_tab in config.VALID_TABS:
+            updates.append("last_active_tab = ?")
+            params.append(last_active_tab)
+        params.append(user_id)
+        with self.connection() as conn:
+            conn.execute(f"UPDATE anon_users SET {', '.join(updates)} WHERE id = ?", params)
+            row = conn.execute(
+                "SELECT id, current_status, last_active_tab, last_seen_at FROM anon_users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def list_user_actions(self, user_id: str, limit: int | None = None) -> list[dict]:
+        """Return recent cloud-saved actions for the user, newest first."""
+        lim = min(max(1, int(limit or config.ACTION_LOG_MAX_RETURN)), 100)
+        with self.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, action_type, summary, target_id, created_at
+                FROM user_actions
+                WHERE user_id = ?
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (user_id, lim),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     def schedule_room_purge(self, room_id: str, minutes: int | None = None) -> str:
         """Accelerate deletion of a room + its messages (e.g. after trip COMPLETED)."""
         mins = config.COMPLETED_ROOM_PURGE_MINUTES if minutes is None else max(0, int(minutes))
@@ -528,6 +633,7 @@ class Database:
         spot_cutoff = (now - timedelta(minutes=config.SPOT_SWITCH_WINDOW_MINUTES)).isoformat()
         late_cutoff = (now - timedelta(days=config.LATE_CANCEL_WINDOW_DAYS)).isoformat()
         geo_cutoff = (now - timedelta(hours=config.GEOFENCE_VALID_HOURS)).isoformat()
+        action_cutoff = (now - timedelta(days=config.ACTION_LOG_RETENTION_DAYS)).isoformat()
 
         with self.connection() as conn:
             msgs = conn.execute(
@@ -577,6 +683,9 @@ class Database:
             flags = conn.execute(
                 "DELETE FROM abuse_flags WHERE julianday(created_at) < julianday(?)", (flag_cutoff,)
             ).rowcount
+            actions = conn.execute(
+                "DELETE FROM user_actions WHERE julianday(created_at) < julianday(?)", (action_cutoff,)
+            ).rowcount
             # Data minimisation: wipe stale anti-spam markers (strike counters are kept).
             conn.execute(
                 """
@@ -625,4 +734,5 @@ class Database:
                 "rooms_purged": rooms,
                 "old_rides_purged": old_rides,
                 "flags_purged": flags,
+                "actions_purged": actions,
             }

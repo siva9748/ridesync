@@ -1,0 +1,26 @@
+[Unit]
+Description=RideSync (SSN / SNUC Privacy-First Carpool PWA)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ridesync
+Group=ridesync
+WorkingDirectory=/opt/ridesync
+EnvironmentFile=/opt/ridesync/.env
+# Single worker is intentional: keeps SQLite WAL + in-memory WebSocket RoomHub & rate limits consistent
+ExecStart=/opt/ridesync/.venv/bin/uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8000 --workers 1 --proxy-headers --forwarded-allow-ips 127.0.0.1 --log-level info
+Restart=always
+RestartSec=3
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/ridesync
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,21 @@
+# Caddy automatically provisions and renews Let's Encrypt HTTPS certificates
+# (required for encrypted origin traffic, mobile GPS geofence, and PWA install)
+# and proxies both HTTP and WebSockets (/ws/*) to Uvicorn on 127.0.0.1:8000.
+#
+# Replace YOUR_DOMAIN below (setup.sh replaces it automatically).
+
+YOUR_DOMAIN {
+    encode zstd gzip
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        -Server
+    }
+
+    # Optional (recommended after verifying Cloudflare Pages proxy works):
+    # Block direct requests that do not carry your ORIGIN_PROXY_SECRET header.
+    # @direct not header X-RideSync-Proxy-Secret "REPLACE_WITH_YOUR_SECRET"
+    # respond @direct 403
+
+    reverse_proxy 127.0.0.1:8000
+}

@@ -1,0 +1,1385 @@
+/**
+ * RideSync (SSN / SNUC) — Minimalist PWA Controller
+ * Leaving SSN Main Gate only · Preferred App · Custom Destination & Departure
+ * One-time geofence verification · Auto-polling Radar · Pre-departure Check-In
+ */
+
+import { api, RoomSocket } from './api.js';
+import { buildSafetySummary, buildWhatsAppBridge } from './helpers.js';
+
+const STORAGE_KEYS = {
+  CATALOG: 'ridesync_catalog_v6',
+  ROOM: 'ridesync_active_room_v6',
+};
+
+const CUSTOM_SPOT_VALUE = '__CUSTOM__';
+const RADAR_POLL_MS = 18000;
+
+const state = {
+  authConfig: null,
+  user: null,
+  catalog: null,
+  activeTab: 'browse',
+  browseFilters: {
+    spot_code: '',
+    ride_id: '',
+    quick_hop: false,
+    women_only: false,
+  },
+  publicRides: [],
+  activeCustomSpots: [],
+  pulse: null,
+  radar: {
+    my_ride: null,
+    radar_matches: [],
+    merge_suggestions: [],
+    incoming_requests: [],
+    outgoing_requests: [],
+    waitlist_rides: [],
+  },
+  lastSignalCount: 0,
+  pollTimer: null,
+  room: null,
+  roomSocket: null,
+  offline: !navigator.onLine,
+};
+
+const $ = (sel) => document.querySelector(sel);
+const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+
+const icon = (name, size = 'sm') =>
+  `<svg class="ico ico-${size}" aria-hidden="true"><use href="#ico-${name}"/></svg>`;
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function showToast(message, type = 'info') {
+  const container = $('#toast-container');
+  const el = document.createElement('div');
+  el.className = `toast ${type}`;
+  el.textContent = message;
+  container.appendChild(el);
+  window.setTimeout(() => {
+    el.style.opacity = '0';
+    window.setTimeout(() => el.remove(), 200);
+  }, 3200);
+}
+
+function formatTime(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+function formatWindow(startIso, endIso) {
+  const s = new Date(startIso);
+  const e = new Date(endIso);
+  if (Number.isNaN(s.getTime())) return '';
+  const today = new Date();
+  const isToday = s.toDateString() === today.toDateString();
+  const day = isToday ? '' : `${s.toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' })} · `;
+  const t1 = s.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const t2 = Number.isNaN(e.getTime()) ? '' : e.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  return t2 ? `${day}${t1}–${t2}` : `${day}${t1}`;
+}
+
+function toDatetimeLocalValue(date) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function formatTtl(expiresIso) {
+  if (!expiresIso) return '';
+  const diffMs = new Date(expiresIso).getTime() - Date.now();
+  if (Number.isNaN(diffMs) || diffMs <= 0) return 'Expiring soon';
+  const mins = Math.round(diffMs / 60000);
+  if (mins < 60) return `~${mins}m left`;
+  return `~${(mins / 60).toFixed(1).replace(/\.0$/, '')}h left`;
+}
+
+async function copyText(text, okMsg = 'Copied') {
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast(okMsg);
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    ta.remove();
+    showToast(okMsg);
+  }
+}
+
+/* ======================== SW, NOTIFICATIONS & POLLING ======================== */
+function initServiceWorkerAndNetwork() {
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {});
+  }
+  const syncOnline = () => {
+    state.offline = !navigator.onLine;
+    $('#offline-banner').classList.toggle('hidden', !state.offline);
+    if (!state.offline && state.user) refreshAllData();
+  };
+  window.addEventListener('online', syncOnline);
+  window.addEventListener('offline', syncOnline);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && state.user && !state.offline) {
+      loadMyRadar({ silent: true });
+      startRadarPolling();
+    } else {
+      stopRadarPolling();
+    }
+  });
+  syncOnline();
+}
+
+function startRadarPolling() {
+  stopRadarPolling();
+  if (!state.user || state.offline || document.visibilityState !== 'visible') return;
+  state.pollTimer = window.setInterval(() => {
+    if (state.user && !state.offline && document.visibilityState === 'visible') {
+      loadMyRadar({ silent: true });
+    }
+  }, RADAR_POLL_MS);
+}
+
+function stopRadarPolling() {
+  if (state.pollTimer) {
+    clearInterval(state.pollTimer);
+    state.pollTimer = null;
+  }
+}
+
+function updateNotifButton() {
+  const btn = $('#btn-enable-notifs');
+  if (!('Notification' in window) || Notification.permission !== 'default') {
+    btn.classList.add('hidden');
+    return;
+  }
+  btn.classList.remove('hidden');
+}
+
+function maybeNotifyNewRadarSignal(newCount) {
+  if (newCount > state.lastSignalCount && state.lastSignalCount >= 0) {
+    if ('Notification' in window && Notification.permission === 'granted' && document.hidden) {
+      new Notification('RideSync Radar', {
+        body: 'New match or ride request waiting in your Radar.',
+        icon: '/static/icons/icon-192.png',
+      });
+    } else if (state.activeTab !== 'radar' && state.lastSignalCount > 0) {
+      showToast('New match or request in Radar');
+    }
+  }
+  state.lastSignalCount = newCount;
+}
+
+/* ======================== BOOTSTRAP & GATES ======================== */
+async function bootstrap() {
+  initServiceWorkerAndNetwork();
+  bindGlobalEvents();
+  updateNotifButton();
+
+  // Read shareable deep links: /?spot=CODE&ride=ID
+  const urlParams = new URLSearchParams(window.location.search);
+  const authError = urlParams.get('auth_error');
+  const deepSpot = urlParams.get('spot');
+  const deepRide = urlParams.get('ride');
+  if (deepSpot) state.browseFilters.spot_code = deepSpot;
+  if (deepRide) state.browseFilters.ride_id = deepRide;
+  if (authError) {
+    const banner = $('#auth-error-banner');
+    banner.textContent = authError;
+    banner.classList.remove('hidden');
+  }
+  if (authError || deepSpot || deepRide) {
+    window.history.replaceState({}, '', '/');
+  }
+
+  try {
+    const cachedCatalog = localStorage.getItem(STORAGE_KEYS.CATALOG);
+    if (cachedCatalog) state.catalog = JSON.parse(cachedCatalog);
+    const cachedRoom = localStorage.getItem(STORAGE_KEYS.ROOM);
+    if (cachedRoom) state.room = JSON.parse(cachedRoom);
+  } catch { /* ignore */ }
+
+  try {
+    const [cfg, cat] = await Promise.all([api.getAuthConfig(), api.getCatalog()]);
+    state.authConfig = cfg;
+    state.catalog = cat;
+    try { localStorage.setItem(STORAGE_KEYS.CATALOG, JSON.stringify(cat)); } catch { /* ignore */ }
+
+    populateCatalogControls();
+
+    if (cfg.authenticated && cfg.user) {
+      await handlePostAuth(cfg.user);
+    } else {
+      showAuthGate(cfg);
+    }
+  } catch {
+    if (state.room) {
+      populateCatalogControls();
+      enterApp({ alias: 'Offline', campus: 'CAMPUS', geofence_verified: true }, true);
+      switchTab('room');
+      renderRoom();
+    } else {
+      showAuthGate({ microsoft_auth_configured: false, dev_auth_enabled: true });
+      showToast('Server unreachable', 'error');
+    }
+  }
+}
+
+function showAuthGate(cfg) {
+  stopRadarPolling();
+  disconnectRoomSocket();
+  state.user = null;
+  $('#app-shell').classList.add('hidden');
+  $('#geo-view').classList.add('hidden');
+  $('#auth-view').classList.remove('hidden');
+
+  const msBtn = $('#btn-ms-login');
+  const msNote = $('#ms-unconfigured-note');
+  msBtn.classList.toggle('btn-primary', Boolean(cfg.microsoft_auth_configured));
+  msBtn.classList.toggle('btn-ghost', !cfg.microsoft_auth_configured);
+  msNote.classList.toggle('hidden', Boolean(cfg.microsoft_auth_configured));
+  $('#dev-auth-panel').classList.toggle('hidden', !cfg.dev_auth_enabled);
+}
+
+function showGeoGate() {
+  stopRadarPolling();
+  $('#auth-view').classList.add('hidden');
+  $('#app-shell').classList.add('hidden');
+  $('#geo-view').classList.remove('hidden');
+  $('#geo-error-banner').classList.add('hidden');
+
+  const geo = state.authConfig?.geofence || {};
+  const radiusKm = ((geo.radius_m || 1500) / 1000).toFixed(1).replace(/\.0$/, '');
+  $('#geo-radius-label').textContent = `${radiusKm} km`;
+  $('#btn-dev-sim-geo').classList.toggle('hidden', !state.authConfig?.dev_auth_enabled);
+}
+
+async function handlePostAuth(user) {
+  state.user = user;
+  const geoRequired = state.authConfig?.geofence?.enabled !== false;
+  if (geoRequired && !user.geofence_verified) {
+    showGeoGate();
+    return;
+  }
+  await enterApp(user);
+}
+
+async function enterApp(user, offlineOnly = false) {
+  state.user = user;
+  $('#auth-view').classList.add('hidden');
+  $('#geo-view').classList.add('hidden');
+  $('#app-shell').classList.remove('hidden');
+  renderUserHeader();
+  if (!offlineOnly) {
+    await refreshAllData();
+    startRadarPolling();
+  }
+}
+
+function renderUserHeader() {
+  if (!state.user) return;
+  $('#user-campus-badge').textContent = state.user.campus || 'CAMPUS';
+  $('#user-alias-text').textContent = state.user.alias || 'Student';
+  const verified = Boolean(state.user.geofence_verified);
+  const geoEnabled = state.authConfig?.geofence?.enabled !== false;
+  $('#btn-geo-badge').classList.toggle('hidden', !verified);
+  if (verified && state.user.geofence_expires_at) {
+    const expStr = formatTime(state.user.geofence_expires_at);
+    $('#geo-badge-text').textContent = 'On campus';
+    $('#btn-geo-badge').title = `Campus verified until ${expStr}`;
+  } else {
+    $('#geo-badge-text').textContent = 'On campus';
+  }
+  $('#geo-reminder-banner').classList.toggle('hidden', !geoEnabled || verified);
+}
+
+async function refreshAllData() {
+  await Promise.allSettled([loadPulse(), loadPublicRides(), loadMyRadar({ silent: true }), loadActiveRoom()]);
+}
+
+/* ======================== ONE-TIME GEOFENCE VERIFICATION ======================== */
+async function submitGeofenceCoords(lat, lng, accuracy = null) {
+  const errBox = $('#geo-error-banner');
+  const btn = $('#btn-verify-location');
+  errBox.classList.add('hidden');
+  btn.disabled = true;
+
+  try {
+    const res = await api.verifyLocation(lat, lng, accuracy);
+    state.user = res.user;
+    showToast(`Campus verified for ${res.valid_hours || 12}h`);
+    await enterApp(res.user);
+  } catch (err) {
+    errBox.textContent = err.message;
+    errBox.classList.remove('hidden');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function requestBrowserLocationPing() {
+  const errBox = $('#geo-error-banner');
+  errBox.classList.add('hidden');
+  if (!('geolocation' in navigator)) {
+    errBox.textContent = 'Geolocation is not supported by this browser.';
+    errBox.classList.remove('hidden');
+    return;
+  }
+  const btn = $('#btn-verify-location');
+  btn.disabled = true;
+  navigator.geolocation.getCurrentPosition(
+    (pos) => submitGeofenceCoords(pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy),
+    (geoErr) => {
+      btn.disabled = false;
+      if (geoErr.code === 1) errBox.textContent = 'Location permission denied. Allow it once to verify.';
+      else if (geoErr.code === 2) errBox.textContent = 'Could not detect location. Step near a window or enable GPS.';
+      else errBox.textContent = 'Location check timed out. Try again.';
+      errBox.classList.remove('hidden');
+    },
+    { enableHighAccuracy: true, timeout: 12000, maximumAge: 0 }
+  );
+}
+
+/* ======================== CATALOG & CONTROLS ======================== */
+function populateCatalogControls() {
+  const cat = state.catalog;
+  if (!cat) return;
+
+  const spotSelect = $('#post-spot');
+  const buildGroup = (label, list) =>
+    `<optgroup label="${escapeHtml(label)}">${list
+      .map((s) => `<option value="${escapeHtml(s.code)}">${escapeHtml(s.name)}</option>`)
+      .join('')}</optgroup>`;
+
+  spotSelect.innerHTML =
+    buildGroup('Quick Hops (<10 km)', cat.spots.filter((s) => s.is_quick_hop)) +
+    buildGroup('OMR Corridor', cat.spots.filter((s) => !s.is_quick_hop && s.corridor === 'OMR')) +
+    buildGroup('GST / West Corridor', cat.spots.filter((s) => !s.is_quick_hop && s.corridor === 'GST_WEST')) +
+    `<optgroup label="Other"><option value="${CUSTOM_SPOT_VALUE}">Custom destination…</option></optgroup>`;
+  if (cat.spots.some((s) => s.code === 'AIRPORT')) spotSelect.value = 'AIRPORT';
+
+  const apps = cat.preferred_apps || [
+    { code: 'ANY', label: 'Any' },
+    { code: 'UBER', label: 'Uber' },
+    { code: 'OLA', label: 'Ola' },
+    { code: 'RAPIDO', label: 'Rapido' },
+    { code: 'AUTO', label: 'Auto' },
+  ];
+  $('#post-app-pills').innerHTML = apps
+    .map(
+      (a, i) =>
+        `<button type="button" class="pill-btn ${i === 0 ? 'active' : ''}" data-val="${escapeHtml(a.code)}">${escapeHtml(a.label)}</button>`
+    )
+    .join('');
+
+  const reqDrop = $('#req-drop-spot');
+  reqDrop.innerHTML =
+    `<option value="">Same destination</option>` +
+    cat.spots.map((s) => `<option value="${escapeHtml(s.code)}">${escapeHtml(s.short_name)}</option>`).join('');
+
+  $('#post-time-presets').innerHTML = (cat.bell_presets || [])
+    .map((p) => `<button type="button" class="chip" data-time-preset="${escapeHtml(p.code)}">${escapeHtml(p.label)}</button>`)
+    .join('');
+
+  setPostWindowOffset(15, 45, false);
+  renderBrowseSpotChips();
+}
+
+function renderBrowseSpotChips() {
+  const cat = state.catalog;
+  if (!cat) return;
+  const current = state.browseFilters.spot_code;
+  const all = [
+    { code: '', short_name: 'All' },
+    ...cat.spots,
+    ...(state.activeCustomSpots || []),
+  ];
+  $('#browse-spot-chips').innerHTML = all
+    .map(
+      (s) =>
+        `<button type="button" class="chip ${s.code === current ? 'active' : ''}" data-browse-spot="${escapeHtml(s.code)}">${escapeHtml(s.short_name)}</button>`
+    )
+    .join('');
+}
+
+function syncCustomDestinationUi() {
+  const isCustom = $('#post-spot').value === CUSTOM_SPOT_VALUE;
+  $('#post-custom-wrap').classList.toggle('hidden', !isCustom);
+  $('#post-custom-dest').required = isCustom;
+  $('#enroute-toggle-row').classList.toggle('hidden', isCustom);
+  if (isCustom) $('#post-allow-enroute').checked = false;
+}
+
+function setPostWindowOffset(startOffsetMins, durationMins, isSprint = false) {
+  const start = new Date(Date.now() + startOffsetMins * 60000);
+  const end = new Date(start.getTime() + durationMins * 60000);
+  $('#post-window-start').value = toDatetimeLocalValue(start);
+  $('#post-window-end').value = toDatetimeLocalValue(end);
+  $('#post-is-sprint').value = isSprint ? 'true' : 'false';
+}
+
+function applyBellPreset(presetCode) {
+  const p = (state.catalog?.bell_presets || []).find((x) => x.code === presetCode);
+  if (!p) return;
+  if (p.kind === 'sprint') {
+    setPostWindowOffset(0, p.window_minutes || 15, true);
+    return;
+  }
+  const d = new Date();
+  if (p.next_day) d.setDate(d.getDate() + 1);
+  d.setHours(p.hour ?? 16, p.minute ?? 30, 0, 0);
+  if (!p.next_day && d.getTime() < Date.now() - 5 * 60000) d.setDate(d.getDate() + 1);
+  $('#post-window-start').value = toDatetimeLocalValue(d);
+  $('#post-window-end').value = toDatetimeLocalValue(new Date(d.getTime() + 30 * 60000));
+  $('#post-is-sprint').value = 'false';
+}
+
+/* ======================== TABS ======================== */
+function switchTab(tabName) {
+  state.activeTab = tabName;
+  $$('.tab-panel').forEach((p) => p.classList.toggle('hidden', p.id !== `tab-${tabName}`));
+  $$('.nav-item').forEach((btn) => btn.classList.toggle('active', btn.dataset.tab === tabName));
+  if (tabName === 'browse') { loadPulse(); loadPublicRides(); }
+  else if (tabName === 'radar') loadMyRadar();
+  else if (tabName === 'room') loadActiveRoom();
+}
+
+/* ======================== TAB 1: BROWSE ======================== */
+async function loadPulse() {
+  try {
+    state.pulse = await api.getPulse();
+    renderPulse();
+  } catch { /* ignore */ }
+}
+
+function renderPulse() {
+  const banner = $('#pulse-banner');
+  const footer = $('#impact-footer');
+  const p = state.pulse;
+  if (!p) { banner.classList.add('hidden'); return; }
+
+  if (Array.isArray(p.hotspots) && p.hotspots.length > 0) {
+    banner.classList.remove('hidden');
+    banner.innerHTML =
+      `<span class="meta-item">${icon('flame')} Busy now:</span>` +
+      p.hotspots
+        .map((h) => `<button type="button" class="pulse-chip" data-pulse-spot="${escapeHtml(h.spot_code)}">${escapeHtml(h.spot_short)}</button>`)
+        .join('');
+  } else {
+    banner.classList.add('hidden');
+  }
+
+  const count = p.campus_impact?.rides_completed || 0;
+  if (count > 0) {
+    footer.classList.remove('hidden');
+    footer.textContent = `${count} shared trip${count === 1 ? '' : 's'} coordinated from SSN Main Gate`;
+  } else {
+    footer.classList.add('hidden');
+  }
+}
+
+async function loadPublicRides() {
+  try {
+    const data = await api.getPublicRides(state.browseFilters);
+    state.publicRides = data.rides || [];
+    state.activeCustomSpots = data.custom_spots || [];
+    renderBrowseSpotChips();
+    renderPublicRides();
+  } catch (err) {
+    if (err.status === 401) showAuthGate(state.authConfig || {});
+  }
+}
+
+function renderRideTags(r) {
+  const tags = [];
+  if (r.is_sprint_now) tags.push(`<span class="tag tag-accent">${icon('zap')} Now</span>`);
+  if (r.preferred_app && r.preferred_app !== 'ANY') {
+    tags.push(`<span class="tag">${icon('car')} ${escapeHtml(r.preferred_app_label || r.preferred_app)}</span>`);
+  }
+  if (r.gender_pref === 'WOMEN_ONLY') tags.push(`<span class="tag tag-pink">${icon('shield')} Women-Only</span>`);
+  if (r.timing_flex === 'STRICT') tags.push(`<span class="tag tag-warn">${icon('clock')} Strict</span>`);
+  if (r.party_size >= 2) tags.push(`<span class="tag">${icon('users')} ${r.party_size} together</span>`);
+  if (r.is_custom_spot) tags.push('<span class="tag">Custom</span>');
+  if (r.allow_enroute) tags.push('<span class="tag">En-route</span>');
+  if (r.match_type === 'EN_ROUTE_CORRIDOR') tags.push('<span class="tag tag-accent">En-route match</span>');
+  if (r.round_trip_return) tags.push(`<span class="tag">Return ${escapeHtml(r.round_trip_return)}</span>`);
+  return tags.join('');
+}
+
+function renderPublicRides() {
+  const list = $('#browse-rides-list');
+  if (!state.publicRides.length) {
+    list.innerHTML = `
+      <div class="card empty-card">
+        <div class="empty-ico-wrap">${icon('compass', 'lg')}</div>
+        <h3>No open rides right now</h3>
+        <p class="muted">Emit a Private Beacon to match silently, or post a ride leaving SSN Main Gate.</p>
+        <div class="empty-actions">
+          <button type="button" class="btn btn-primary btn-sm" data-jump-tab="post">+ Post Ride</button>
+          ${state.browseFilters.ride_id || state.browseFilters.spot_code ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-clear-filters">Show All</button>` : ''}
+        </div>
+      </div>`;
+    return;
+  }
+
+  list.innerHTML = state.publicRides
+    .map((r) => {
+      const full = r.seats_open <= 0 || r.status === 'FULL';
+      const tags = renderRideTags(r);
+
+      let actions = '';
+      if (r.is_mine) {
+        actions = `<button type="button" class="btn btn-ghost btn-sm" data-jump-tab="radar">Manage in Radar</button>`;
+      } else if (full) {
+        actions = `
+          <button type="button" class="btn btn-secondary btn-sm" data-action="waitlist" data-ride-id="${escapeHtml(r.id)}" data-on-waitlist="${r.on_waitlist ? 'true' : 'false'}">
+            ${r.on_waitlist ? 'On Waitlist' : 'Waitlist'}
+          </button>
+          <button type="button" class="btn btn-primary btn-sm" data-action="start-second" data-ride-id="${escapeHtml(r.id)}">Start 2nd Group</button>`;
+      } else {
+        actions = `<button type="button" class="btn btn-primary btn-sm" data-action="open-request" data-ride-id="${escapeHtml(r.id)}" data-req-type="JOIN">Request Seat</button>`;
+      }
+
+      return `
+        <article class="card ride-card">
+          <div class="ride-top">
+            <div>
+              <div class="ride-title">${escapeHtml(r.spot_short || r.spot_name)}</div>
+              <div class="ride-meta">
+                <span class="meta-item">${icon('clock')} ${escapeHtml(formatWindow(r.window_start, r.window_end))}</span>
+                <span class="meta-item">${icon('pin')} ${escapeHtml(r.pickup_label)}</span>
+              </div>
+            </div>
+            <div class="ride-price">
+              <strong>${full ? 'Full' : `${r.seats_open} open`}</strong>
+              <span>of ${r.total_seats}</span>
+            </div>
+          </div>
+          ${tags ? `<div class="ride-tags">${tags}</div>` : ''}
+          ${r.note ? `<p class="ride-note">${escapeHtml(r.note)}</p>` : ''}
+          <div class="ride-actions">${actions}</div>
+        </article>`;
+    })
+    .join('');
+}
+
+/* ======================== TAB 2: POST ======================== */
+function updateSubmitButtonLabel() {
+  const vis = document.querySelector('input[name="visibility"]:checked')?.value || 'PRIVATE_BEACON';
+  $('#btn-submit-ride').textContent =
+    vis === 'PUBLIC_BOARD' ? 'Publish to Public Board' : 'Emit Private Beacon';
+}
+
+function prefillSecondGroup(ride) {
+  switchTab('post');
+  const pubRadio = document.querySelector('input[name="visibility"][value="PUBLIC_BOARD"]');
+  if (pubRadio) pubRadio.checked = true;
+  updateSubmitButtonLabel();
+
+  if (ride.is_custom_spot) {
+    $('#post-spot').value = CUSTOM_SPOT_VALUE;
+    $('#post-custom-dest').value = ride.custom_spot_label || ride.spot_short || '';
+  } else if (ride.spot_code) {
+    $('#post-spot').value = ride.spot_code;
+  }
+  syncCustomDestinationUi();
+
+  if (ride.window_start) $('#post-window-start').value = toDatetimeLocalValue(new Date(ride.window_start));
+  if (ride.window_end) $('#post-window-end').value = toDatetimeLocalValue(new Date(ride.window_end));
+  $('#post-women-only').checked = ride.gender_pref === 'WOMEN_ONLY';
+  $('#post-allow-enroute').checked = Boolean(ride.allow_enroute) && !ride.is_custom_spot;
+  showToast(`Pre-filled 2nd group for ${ride.spot_short}`);
+}
+
+async function handleCreateRide(e) {
+  e.preventDefault();
+  const feedback = $('#post-feedback');
+  feedback.classList.add('hidden');
+
+  const startDate = new Date($('#post-window-start').value);
+  const endDate = new Date($('#post-window-end').value);
+  if (Number.isNaN(startDate.getTime()) || Number.isNaN(endDate.getTime()) || endDate <= startDate) {
+    feedback.className = 'alert alert-danger';
+    feedback.textContent = 'End time must be after start time.';
+    return;
+  }
+
+  const isCustom = $('#post-spot').value === CUSTOM_SPOT_VALUE;
+  const customDest = $('#post-custom-dest').value.trim();
+  if (isCustom && customDest.length < 2) {
+    feedback.className = 'alert alert-danger';
+    feedback.textContent = 'Enter a custom destination name (at least 2 characters).';
+    return;
+  }
+
+  const partySize = Number($('#post-party-size').value) || 1;
+  const totalSeats = Math.max(partySize + 1, Number($('#post-total-seats').value) || 4);
+
+  const payload = {
+    visibility: document.querySelector('input[name="visibility"]:checked')?.value || 'PRIVATE_BEACON',
+    spot_code: isCustom ? undefined : $('#post-spot').value,
+    custom_destination: isCustom ? customDest : undefined,
+    preferred_app: $('#post-preferred-app').value || 'ANY',
+    allow_enroute: isCustom ? false : $('#post-allow-enroute').checked,
+    party_size: partySize,
+    total_seats: totalSeats,
+    gender_pref: $('#post-women-only').checked ? 'WOMEN_ONLY' : 'ANY',
+    luggage_size: $('#post-luggage-size').value,
+    timing_flex: $('#post-timing-flex').value,
+    is_sprint_now: $('#post-is-sprint').value === 'true',
+    round_trip_return: $('#post-round-trip').value.trim() || null,
+    note: $('#post-note').value.trim() || null,
+    window_start: startDate.toISOString(),
+    window_end: endDate.toISOString(),
+  };
+
+  const btn = $('#btn-submit-ride');
+  btn.disabled = true;
+  try {
+    const res = await api.createRide(payload);
+    showToast(res.replaced_previous ? 'Updated your active ride.' : payload.visibility === 'PUBLIC_BOARD' ? 'Published!' : 'Beacon active.');
+    $('#post-note').value = '';
+    await Promise.all([loadMyRadar({ silent: true }), loadPublicRides(), loadPulse()]);
+    switchTab('radar');
+  } catch (err) {
+    if (err.data?.code === 'GEOFENCE_REQUIRED') { showGeoGate(); return; }
+    feedback.className = err.status === 429 ? 'alert alert-warn' : 'alert alert-danger';
+    feedback.textContent = err.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+/* ======================== TAB 3: RADAR ======================== */
+async function loadMyRadar({ silent = false } = {}) {
+  try {
+    state.radar = await api.getMyRadar();
+    const signalCount =
+      (state.radar.incoming_requests?.length || 0) +
+      (state.radar.radar_matches?.length || 0) +
+      (state.radar.merge_suggestions?.length || 0);
+    if (silent) maybeNotifyNewRadarSignal(signalCount);
+    else state.lastSignalCount = signalCount;
+    renderRadar();
+  } catch (err) {
+    if (err.status === 401) showAuthGate(state.authConfig || {});
+  }
+}
+
+function renderRadar() {
+  const { my_ride, radar_matches, merge_suggestions, incoming_requests, outgoing_requests, waitlist_rides } = state.radar;
+  const badgeCount = (incoming_requests?.length || 0) + (merge_suggestions?.length || 0);
+  const navBadge = $('#nav-radar-badge');
+  navBadge.textContent = String(badgeCount);
+  navBadge.classList.toggle('hidden', badgeCount === 0);
+
+  const myWrap = $('#radar-my-ride');
+  if (!my_ride) {
+    myWrap.innerHTML = `
+      <div class="card empty-card">
+        <div class="empty-ico-wrap">${icon('radar', 'lg')}</div>
+        <h3>No active beacon</h3>
+        <p class="muted">Emit a private beacon to find students heading to the same place.</p>
+        <div class="empty-actions">
+          <button type="button" class="btn btn-primary btn-sm" data-jump-tab="post">+ Emit Beacon</button>
+        </div>
+      </div>`;
+  } else {
+    const isBeacon = my_ride.visibility === 'PRIVATE_BEACON';
+    const tags = renderRideTags(my_ride);
+    myWrap.innerHTML = `
+      <article class="card ride-card">
+        <div class="ride-top">
+          <div>
+            <span class="tag tag-accent">${icon(isBeacon ? 'lock' : 'globe')} ${isBeacon ? 'Private Beacon' : 'Public Board'}</span>
+            <div class="ride-title mt-8">${escapeHtml(my_ride.spot_short || my_ride.spot_name)}</div>
+            <div class="ride-meta">
+              <span class="meta-item">${icon('clock')} ${escapeHtml(formatWindow(my_ride.window_start, my_ride.window_end))}</span>
+              <span class="meta-item">${icon('pin')} ${escapeHtml(my_ride.pickup_label)}</span>
+            </div>
+          </div>
+          <div class="ride-price">
+            <strong>${my_ride.seats_taken}/${my_ride.total_seats}</strong>
+            <span>${escapeHtml(formatTtl(my_ride.expires_at))}</span>
+          </div>
+        </div>
+        ${tags ? `<div class="ride-tags">${tags}</div>` : ''}
+        <div class="ride-actions">
+          <button type="button" class="btn btn-secondary btn-sm" data-action="heartbeat" data-ride-id="${escapeHtml(my_ride.id)}">${icon('pulse')} Active</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-action="wa-bridge">${icon('share')} Share</button>
+          <button type="button" class="btn btn-danger-ghost btn-sm" data-action="cancel-ride" data-ride-id="${escapeHtml(my_ride.id)}">Cancel</button>
+        </div>
+      </article>`;
+  }
+
+  $('#radar-incoming-wrap').classList.toggle('hidden', !incoming_requests?.length);
+  $('#radar-incoming').innerHTML = (incoming_requests || [])
+    .map(
+      (req) => `
+      <div class="card ride-card">
+        <div class="ride-top">
+          <div>
+            <div class="ride-title">${escapeHtml(req.requester_alias)} <span class="campus-tag">${escapeHtml(req.requester_campus)}</span></div>
+            <div class="ride-meta">Party of ${req.requester_party_size} · ${escapeHtml(req.requester_luggage)}${req.requester_drop_label ? ` · ${escapeHtml(req.requester_drop_label)}` : ''}</div>
+          </div>
+        </div>
+        <div class="ride-actions">
+          <button type="button" class="btn btn-primary btn-sm" data-action="respond-req" data-req-id="${escapeHtml(req.id)}" data-decision="ACCEPT">Accept</button>
+          <button type="button" class="btn btn-danger-ghost btn-sm" data-action="respond-req" data-req-id="${escapeHtml(req.id)}" data-decision="DECLINE">Decline</button>
+        </div>
+      </div>`
+    )
+    .join('');
+
+  $('#radar-merges-wrap').classList.toggle('hidden', !merge_suggestions?.length);
+  $('#radar-merges').innerHTML = (merge_suggestions || [])
+    .map((m) => {
+      const mp = m.merge_preview || {};
+      return `
+        <div class="card ride-card">
+          <div class="ride-top">
+            <div>
+              <div class="ride-title">${escapeHtml(m.spot_short)} (${m.seats_taken} riders)</div>
+              <div class="ride-meta">
+                <span class="meta-item">${icon('clock')} ${escapeHtml(formatWindow(m.window_start, m.window_end))}</span>
+              </div>
+            </div>
+            <div class="ride-price">
+              <strong>${mp.combined_riders || '?'} total</strong>
+              <span>in 1 cab</span>
+            </div>
+          </div>
+          <div class="ride-actions">
+            <button type="button" class="btn btn-primary btn-sm" data-action="quick-request" data-ride-id="${escapeHtml(m.id)}" data-req-type="GROUP_MERGE">Request Merge</button>
+          </div>
+        </div>`;
+    })
+    .join('');
+
+  $('#radar-matches-wrap').classList.toggle('hidden', !radar_matches?.length);
+  $('#radar-matches').innerHTML = (radar_matches || [])
+    .map(
+      (m) => `
+      <div class="card ride-card">
+        <div class="ride-top">
+          <div>
+            <div class="ride-title">${escapeHtml(m.spot_short || m.spot_name)}</div>
+            <div class="ride-meta">
+              <span class="meta-item">${icon('clock')} ${escapeHtml(formatWindow(m.window_start, m.window_end))}</span>
+              ${m.preferred_app && m.preferred_app !== 'ANY' ? `<span class="meta-item">${icon('car')} ${escapeHtml(m.preferred_app_label)}</span>` : ''}
+            </div>
+          </div>
+          <div class="ride-price"><strong>${m.seats_open} open</strong></div>
+        </div>
+        <div class="ride-actions">
+          <button type="button" class="btn btn-primary btn-sm" data-action="quick-request" data-ride-id="${escapeHtml(m.id)}" data-req-type="BEACON_PING">Ping to Share</button>
+        </div>
+      </div>`
+    )
+    .join('');
+
+  $('#radar-outgoing-wrap').classList.toggle('hidden', !outgoing_requests?.length);
+  $('#radar-outgoing').innerHTML = (outgoing_requests || [])
+    .map(
+      (req) => `
+      <div class="card row-between">
+        <div>
+          <div class="ride-title">${escapeHtml(req.target_ride?.spot_short || 'Ride')}</div>
+          <div class="ride-meta">${escapeHtml(formatTime(req.target_ride?.window_start))} · Pending</div>
+        </div>
+        <button type="button" class="btn btn-danger-ghost btn-sm" data-action="cancel-req" data-req-id="${escapeHtml(req.id)}">Cancel</button>
+      </div>`
+    )
+    .join('');
+
+  $('#radar-waitlist-wrap').classList.toggle('hidden', !waitlist_rides?.length);
+  $('#radar-waitlist').innerHTML = (waitlist_rides || [])
+    .map(
+      (r) => `
+      <div class="card row-between">
+        <div>
+          <div class="ride-title">${escapeHtml(r.spot_short)}</div>
+          <div class="ride-meta">${escapeHtml(formatWindow(r.window_start, r.window_end))}</div>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" data-action="waitlist" data-ride-id="${escapeHtml(r.id)}" data-on-waitlist="true">Remove</button>
+      </div>`
+    )
+    .join('');
+}
+
+/* ======================== TAB 4: RIDE ROOM ======================== */
+async function loadActiveRoom() {
+  try {
+    const data = await api.getActiveRoom();
+    state.room = data.room || null;
+    try {
+      if (state.room) localStorage.setItem(STORAGE_KEYS.ROOM, JSON.stringify(state.room));
+      else localStorage.removeItem(STORAGE_KEYS.ROOM);
+    } catch { /* ignore */ }
+    renderRoom();
+    syncRoomSocket();
+  } catch (err) {
+    if (err.status === 401) showAuthGate(state.authConfig || {});
+    else if (state.room) renderRoom();
+  }
+}
+
+function syncRoomSocket() {
+  if (!state.room || state.offline) { disconnectRoomSocket(); return; }
+  if (state.roomSocket && state.roomSocket.roomId === state.room.id) return;
+  disconnectRoomSocket();
+  state.roomSocket = new RoomSocket(state.room.id, {
+    onStatus: (status) => {
+      const pill = $('#ws-status-pill');
+      if (!pill) return;
+      pill.className = `ws-pill ${status}`;
+      pill.textContent = status === 'live' ? '● Live' : status === 'reconnecting' ? 'Reconnecting…' : 'Offline';
+    },
+    onEvent: (evt) => handleRoomWsEvent(evt),
+  });
+  state.roomSocket.connect();
+}
+
+function disconnectRoomSocket() {
+  if (state.roomSocket) { state.roomSocket.close(); state.roomSocket = null; }
+}
+
+function cacheCurrentRoom() {
+  try { if (state.room) localStorage.setItem(STORAGE_KEYS.ROOM, JSON.stringify(state.room)); } catch { /* ignore */ }
+}
+
+function handleRoomWsEvent(evt) {
+  if (!state.room) return;
+  const { type, payload } = evt;
+  if (type === 'chat_message' && payload) {
+    if (!(state.room.messages || []).some((m) => m.id === payload.id)) {
+      state.room.messages = [...(state.room.messages || []), payload];
+      renderRoomChat();
+      cacheCurrentRoom();
+    }
+  } else if (type === 'roll_call_updated' && payload) {
+    const member = (state.room.members || []).find((m) => m.user_id === payload.user_id);
+    if (member) {
+      member.roll_call = payload.roll_call;
+      member.delay_minutes = payload.delay_minutes || 0;
+      renderRoomMembers();
+      cacheCurrentRoom();
+    } else loadActiveRoom();
+  } else if (type === 'checkin_updated' && payload) {
+    const member = (state.room.members || []).find((m) => m.user_id === payload.user_id);
+    if (member) {
+      member.checked_in = true;
+      renderRoomCheckin();
+      renderRoomMembers();
+      cacheCurrentRoom();
+    }
+  } else if (type === 'cab_plate_updated' && payload) {
+    state.room.cab_plate = payload.cab_plate;
+    renderSafetyBox();
+    cacheCurrentRoom();
+    showToast(`Cab plate: ${payload.cab_plate}`);
+  } else if (type === 'member_joined' || type === 'group_merged' || type === 'member_left') {
+    loadActiveRoom();
+  } else if (type === 'room_completed') {
+    showToast('Trip started — room closed');
+    state.room = null;
+    localStorage.removeItem(STORAGE_KEYS.ROOM);
+    disconnectRoomSocket();
+    renderRoom();
+    loadMyRadar({ silent: true });
+    loadPulse();
+  }
+}
+
+function renderRoomCheckin() {
+  const r = state.room;
+  const bar = $('#room-checkin-bar');
+  if (!r) { bar.classList.add('hidden'); return; }
+  const me = (r.members || []).find((m) => m.is_me);
+  const startMs = new Date(r.window_start).getTime();
+  const minsUntil = (startMs - Date.now()) / 60000;
+  const checkinWindow = state.catalog?.limits?.checkin_window_minutes || 30;
+  const showBar = !Number.isNaN(startMs) && minsUntil <= checkinWindow && me && !me.checked_in;
+  bar.classList.toggle('hidden', !showBar);
+}
+
+function renderRoom() {
+  const r = state.room;
+  $('#nav-room-dot').classList.toggle('hidden', !r);
+  $('#room-empty').classList.toggle('hidden', Boolean(r));
+  $('#room-active').classList.toggle('hidden', !r);
+  if (!r) return;
+
+  const vfit = r.vehicle_fit || {};
+  const appChip =
+    r.preferred_app && r.preferred_app !== 'ANY'
+      ? `<span class="tag tag-accent">${icon('car')} ${escapeHtml(r.preferred_app_label || r.preferred_app)}</span>`
+      : '';
+  $('#room-header-card').innerHTML = `
+    <div class="ride-top">
+      <div>
+        <div class="ride-title">${escapeHtml(r.spot_short || r.spot_name)} ${appChip}</div>
+        <div class="ride-meta">
+          <span class="meta-item">${icon('pin')} ${escapeHtml(r.pickup_label)}</span>
+          <span class="meta-item">${icon('clock')} ${escapeHtml(formatWindow(r.window_start, r.window_end))}</span>
+        </div>
+      </div>
+      <div class="ride-price">
+        <strong>${r.total_riders}/${r.total_seats}</strong>
+        <span>${escapeHtml(vfit.vehicle || 'Sedan')}</span>
+      </div>
+    </div>`;
+
+  const hsColor = r.handshake_color || '#ff6b4a';
+  $('#handshake-swatch').style.background = hsColor;
+  $('#handshake-code-preview').textContent = r.handshake_code || 'CAMPUS';
+  $('#handshake-overlay').style.background = hsColor;
+  $('#handshake-big-code').textContent = r.handshake_code || 'CAMPUS';
+
+  renderRoomCheckin();
+  renderRoomMembers();
+  renderRoomChat();
+  renderSafetyBox();
+}
+
+function renderRoomMembers() {
+  const members = state.room?.members || [];
+  const me = members.find((m) => m.is_me);
+  $$('[data-rollcall]').forEach((btn) => btn.classList.toggle('active', me && me.roll_call === btn.dataset.rollcall));
+  $('#btn-delay-20').classList.toggle('active', Boolean(me && me.roll_call === 'DELAYED'));
+
+  const statusTag = (m) => {
+    const checkBadge = m.checked_in ? `<span class="tag tag-ok">${icon('check')} In</span>` : '';
+    if (m.roll_call === 'AT_PICKUP') return `${checkBadge}<span class="tag tag-ok">${icon('pin')} At Gate</span>`;
+    if (m.roll_call === 'IN_CAB') return `${checkBadge}<span class="tag tag-ok">In Cab</span>`;
+    if (m.roll_call === 'DELAYED') return `${checkBadge}<span class="tag tag-warn">${icon('clock')} +${m.delay_minutes || 20}m</span>`;
+    return `${checkBadge}<span class="tag">Heading</span>`;
+  };
+
+  $('#room-members-list').innerHTML = members
+    .map(
+      (m) => `
+      <div class="member-row">
+        <div>
+          <strong>${escapeHtml(m.alias)}${m.is_me ? ' (You)' : ''}</strong>
+          <span class="campus-tag">${escapeHtml(m.campus)}</span>
+        </div>
+        <div class="ride-tags">${statusTag(m)}</div>
+      </div>`
+    )
+    .join('');
+}
+
+function renderRoomChat() {
+  const box = $('#chat-messages');
+  const msgs = state.room?.messages || [];
+  if (!msgs.length) {
+    box.innerHTML = `<div class="chat-msg system">Coordinate at SSN Main Gate here. Links &amp; phones are blocked.</div>`;
+    return;
+  }
+  const myId = state.user?.id;
+  box.innerHTML = msgs
+    .map((m) => {
+      if (m.is_system) return `<div class="chat-msg system">${escapeHtml(m.body)}</div>`;
+      const isMine = myId && m.sender_id === myId;
+      return `
+        <div class="chat-msg ${isMine ? 'mine' : ''}">
+          ${!isMine ? `<div class="chat-sender">${escapeHtml(m.sender_alias || 'Peer')}</div>` : ''}
+          <div>${escapeHtml(m.body)}</div>
+          <div class="chat-time">${escapeHtml(formatTime(m.created_at))}</div>
+        </div>`;
+    })
+    .join('');
+  box.scrollTop = box.scrollHeight;
+}
+
+function renderSafetyBox() {
+  const r = state.room;
+  if (!r) return;
+  const input = $('#cab-plate-input');
+  if (document.activeElement !== input) input.value = r.cab_plate || '';
+  const summary = buildSafetySummary(r);
+  $('#safety-summary-preview').textContent = summary;
+  $('#btn-wa-safety').href = `https://wa.me/?text=${encodeURIComponent(summary)}`;
+}
+
+/* ======================== MODALS ======================== */
+function openModal(id) { $(`#${id}`).classList.remove('hidden'); }
+function closeModal(id) { $(`#${id}`).classList.add('hidden'); }
+
+function openRequestModal(rideId, reqType = 'JOIN') {
+  const ride = state.publicRides.find((r) => r.id === rideId);
+  $('#req-ride-id').value = rideId;
+  $('#req-type').value = reqType;
+  $('#modal-req-subtitle').textContent = ride
+    ? `${ride.spot_short} · ${formatWindow(ride.window_start, ride.window_end)}`
+    : '';
+  $('#req-party-size').value = '1';
+  $('#req-luggage').value = 'SMALL';
+  $('#req-drop-spot').value = '';
+  $('#req-drop-group').classList.toggle('hidden', ride ? !ride.allow_enroute : false);
+  openModal('modal-request');
+}
+
+async function openAuditModal() {
+  openModal('modal-audit');
+  const exp = state.user?.geofence_expires_at;
+  $('#audit-geo-status').textContent = exp
+    ? `Campus verified until ${formatTime(exp)}`
+    : 'Campus location not currently verified';
+  $('#audit-json-view').textContent = 'Loading…';
+  try {
+    $('#audit-json-view').textContent = JSON.stringify(await api.getDataAudit(), null, 2);
+  } catch (err) {
+    $('#audit-json-view').textContent = `Error: ${err.message}`;
+  }
+}
+
+function openFlagModal() {
+  const others = (state.room?.members || []).filter((m) => !m.is_me);
+  if (!others.length) { showToast('No co-riders to flag', 'warn'); return; }
+  $('#flag-target').innerHTML = others
+    .map((m) => `<option value="${escapeHtml(m.user_id)}">${escapeHtml(m.alias)} (${escapeHtml(m.campus)})</option>`)
+    .join('');
+  openModal('modal-flag');
+}
+
+/* ======================== EVENTS ======================== */
+function bindGlobalEvents() {
+  // Dev Sandbox logins
+  $$('[data-dev-email]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      try {
+        const res = await api.devLogin(btn.dataset.devEmail, btn.dataset.devAlias);
+        await handlePostAuth(res.user);
+      } catch (err) { showToast(err.message, 'error'); }
+    });
+  });
+
+  $('#dev-login-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const res = await api.devLogin($('#dev-email').value.trim(), $('#dev-alias').value.trim());
+      await handlePostAuth(res.user);
+    } catch (err) { showToast(err.message, 'error'); }
+  });
+
+  // Geofence Gate events
+  $('#btn-verify-location').addEventListener('click', requestBrowserLocationPing);
+  $('#btn-dev-sim-geo').addEventListener('click', () => {
+    const geo = state.authConfig?.geofence || {};
+    submitGeofenceCoords(geo.campus_lat || 12.752, geo.campus_lng || 80.1973, 25);
+  });
+  $('#btn-geo-skip').addEventListener('click', () => enterApp(state.user));
+  $('#btn-open-geo-gate').addEventListener('click', showGeoGate);
+  $('#btn-geo-badge').addEventListener('click', showGeoGate);
+  $('#btn-audit-reverify').addEventListener('click', () => { closeModal('modal-audit'); showGeoGate(); });
+  $('#btn-geo-logout').addEventListener('click', async () => {
+    try { await api.logout(); } catch { /* ignore */ }
+    showAuthGate(state.authConfig || { dev_auth_enabled: true });
+  });
+
+  // Topbar & My Data deletion
+  $('#btn-edit-alias').addEventListener('click', () => {
+    $('#alias-input').value = state.user?.alias || '';
+    openModal('modal-alias');
+  });
+  $('#alias-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const res = await api.updateAlias($('#alias-input').value.trim());
+      state.user = res.user;
+      renderUserHeader();
+      closeModal('modal-alias');
+    } catch (err) { showToast(err.message, 'error'); }
+  });
+  $('#btn-data-audit').addEventListener('click', openAuditModal);
+  $('#btn-delete-account').addEventListener('click', async () => {
+    if (!window.confirm('Delete your anonymous account, active rides, and room memberships permanently?')) return;
+    try {
+      await api.deleteMe();
+      localStorage.removeItem(STORAGE_KEYS.ROOM);
+      state.room = null;
+      closeModal('modal-audit');
+      showAuthGate(state.authConfig || { dev_auth_enabled: true });
+      showToast('Account & data deleted');
+    } catch (err) { showToast(err.message, 'error'); }
+  });
+  $('#btn-logout').addEventListener('click', async () => {
+    try { await api.logout(); } catch { /* ignore */ }
+    localStorage.removeItem(STORAGE_KEYS.ROOM);
+    state.room = null;
+    showAuthGate(state.authConfig || { dev_auth_enabled: true });
+  });
+
+  // Optional Browser Notification permission
+  $('#btn-enable-notifs').addEventListener('click', async () => {
+    if (!('Notification' in window)) return;
+    const res = await Notification.requestPermission();
+    updateNotifButton();
+    if (res === 'granted') showToast('Match alerts enabled');
+  });
+
+  // Nav & delegated jumps/modals
+  $$('.nav-item').forEach((btn) => btn.addEventListener('click', () => switchTab(btn.dataset.tab)));
+  document.addEventListener('click', (e) => {
+    const jump = e.target.closest('[data-jump-tab]');
+    if (jump) { switchTab(jump.dataset.jumpTab); return; }
+    if (e.target.id === 'btn-clear-filters') {
+      state.browseFilters.spot_code = '';
+      state.browseFilters.ride_id = '';
+      renderBrowseSpotChips();
+      loadPublicRides();
+      return;
+    }
+    const closeBtn = e.target.closest('[data-close-modal]');
+    if (closeBtn) { closeModal(closeBtn.dataset.closeModal); return; }
+    if (e.target.classList.contains('modal-backdrop')) e.target.classList.add('hidden');
+  });
+
+  // Tab 1 Filters
+  $('#filter-quick-hop').addEventListener('click', (e) => {
+    state.browseFilters.quick_hop = !state.browseFilters.quick_hop;
+    e.currentTarget.classList.toggle('active', state.browseFilters.quick_hop);
+    loadPublicRides();
+  });
+  $('#filter-women-only').addEventListener('click', (e) => {
+    state.browseFilters.women_only = !state.browseFilters.women_only;
+    e.currentTarget.classList.toggle('active', state.browseFilters.women_only);
+    loadPublicRides();
+  });
+  $('#browse-spot-chips').addEventListener('click', (e) => {
+    const chip = e.target.closest('[data-browse-spot]');
+    if (!chip) return;
+    state.browseFilters.spot_code = chip.dataset.browseSpot;
+    state.browseFilters.ride_id = '';
+    renderBrowseSpotChips();
+    loadPublicRides();
+  });
+  $('#pulse-banner').addEventListener('click', (e) => {
+    const chip = e.target.closest('[data-pulse-spot]');
+    if (!chip) return;
+    state.browseFilters.spot_code = chip.dataset.pulseSpot;
+    state.browseFilters.ride_id = '';
+    renderBrowseSpotChips();
+    loadPublicRides();
+  });
+
+  // Delegated ride/request actions
+  document.addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-action]');
+    if (!btn) return;
+    const { action, rideId, reqId, reqType, decision, onWaitlist } = btn.dataset;
+    try {
+      if (action === 'open-request') openRequestModal(rideId, reqType || 'JOIN');
+      else if (action === 'start-second') {
+        const ride = state.publicRides.find((r) => r.id === rideId);
+        if (ride) prefillSecondGroup(ride);
+      } else if (action === 'waitlist') {
+        if (onWaitlist === 'true') await api.leaveWaitlist(rideId);
+        else await api.joinWaitlist(rideId);
+        await Promise.all([loadPublicRides(), loadMyRadar({ silent: true })]);
+      } else if (action === 'heartbeat') {
+        await api.heartbeatRide(rideId);
+        showToast('Still active');
+        await loadMyRadar({ silent: true });
+      } else if (action === 'wa-bridge' && state.radar.my_ride) {
+        await copyText(buildWhatsAppBridge(state.radar.my_ride), 'Share link copied');
+      } else if (action === 'cancel-ride') {
+        const res = await api.deleteRide(rideId);
+        showToast(res.message || 'Cancelled');
+        await Promise.all([loadMyRadar({ silent: true }), loadPublicRides(), loadActiveRoom()]);
+      } else if (action === 'quick-request') {
+        await api.requestRide(rideId, {
+          request_type: reqType || 'BEACON_PING',
+          party_size: state.radar.my_ride?.party_size || 1,
+          luggage_size: state.radar.my_ride?.luggage_size || 'SMALL',
+        });
+        showToast('Request sent');
+        await loadMyRadar({ silent: true });
+      } else if (action === 'respond-req') {
+        const res = await api.respondRequest(reqId, decision);
+        await Promise.all([loadMyRadar({ silent: true }), loadActiveRoom(), loadPublicRides()]);
+        if (decision === 'ACCEPT' && res.room_id) switchTab('room');
+      } else if (action === 'cancel-req') {
+        await api.cancelRequest(reqId);
+        await loadMyRadar({ silent: true });
+      }
+    } catch (err) {
+      if (err.data?.code === 'GEOFENCE_REQUIRED') { showGeoGate(); return; }
+      showToast(err.message, err.status === 429 ? 'warn' : 'error');
+    }
+  });
+
+  // Request modal submit
+  $('#request-seat-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await api.requestRide($('#req-ride-id').value, {
+        request_type: $('#req-type').value || 'JOIN',
+        party_size: Number($('#req-party-size').value) || 1,
+        luggage_size: $('#req-luggage').value || 'SMALL',
+        drop_spot_code: $('#req-drop-spot').value || null,
+      });
+      closeModal('modal-request');
+      showToast('Request sent');
+      await loadMyRadar({ silent: true });
+    } catch (err) {
+      if (err.data?.code === 'GEOFENCE_REQUIRED') { closeModal('modal-request'); showGeoGate(); return; }
+      showToast(err.message, err.status === 429 ? 'warn' : 'error');
+    }
+  });
+
+  // Tab 2 controls
+  $$('input[name="visibility"]').forEach((r) => r.addEventListener('change', updateSubmitButtonLabel));
+  $('#post-spot').addEventListener('change', syncCustomDestinationUi);
+  $('#post-window-start').addEventListener('change', () => {
+    const startVal = $('#post-window-start').value;
+    const s = new Date(startVal);
+    if (!Number.isNaN(s.getTime())) {
+      $('#post-window-end').value = toDatetimeLocalValue(new Date(s.getTime() + 30 * 60000));
+      $('#post-is-sprint').value = 'false';
+      $$('[data-time-preset]').forEach((c) => c.classList.remove('active'));
+    }
+  });
+  $('#post-time-presets').addEventListener('click', (e) => {
+    const chip = e.target.closest('[data-time-preset]');
+    if (!chip) return;
+    applyBellPreset(chip.dataset.timePreset);
+    $$('[data-time-preset]').forEach((c) => c.classList.toggle('active', c === chip));
+  });
+  $$('[data-radio-group]').forEach((group) => {
+    const hiddenId = {
+      party_size: 'post-party-size',
+      preferred_app: 'post-preferred-app',
+      timing_flex: 'post-timing-flex',
+      luggage_size: 'post-luggage-size',
+    }[group.dataset.radioGroup];
+    group.addEventListener('click', (e) => {
+      const btn = e.target.closest('.pill-btn');
+      if (!btn) return;
+      group.querySelectorAll('.pill-btn').forEach((b) => b.classList.toggle('active', b === btn));
+      if (hiddenId) $(`#${hiddenId}`).value = btn.dataset.val;
+    });
+  });
+  $('#post-ride-form').addEventListener('submit', handleCreateRide);
+  $('#btn-refresh-radar').addEventListener('click', () => loadMyRadar());
+
+  // Tab 4 controls
+  $('#btn-open-handshake').addEventListener('click', () => $('#handshake-overlay').classList.remove('hidden'));
+  $('#btn-close-handshake').addEventListener('click', () => $('#handshake-overlay').classList.add('hidden'));
+  $('#handshake-overlay').addEventListener('click', (e) => {
+    if (e.target === e.currentTarget) $('#handshake-overlay').classList.add('hidden');
+  });
+
+  $('#btn-room-checkin').addEventListener('click', async () => {
+    if (!state.room) return;
+    try {
+      await api.checkInRoom(state.room.id);
+      const me = (state.room.members || []).find((m) => m.is_me);
+      if (me) me.checked_in = true;
+      renderRoomCheckin();
+      renderRoomMembers();
+      showToast('Confirmed: Still going!');
+    } catch (err) { showToast(err.message, 'error'); }
+  });
+
+  $$('[data-rollcall]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      if (!state.room) return;
+      try { await api.updateRollCall(state.room.id, btn.dataset.rollcall, 0); }
+      catch (err) { showToast(err.message, 'error'); }
+    });
+  });
+  $('#btn-delay-20').addEventListener('click', async () => {
+    if (!state.room) return;
+    try { await api.updateRollCall(state.room.id, 'DELAYED', 20); }
+    catch (err) { showToast(err.message, 'error'); }
+  });
+
+  const sendChatText = async (text) => {
+    if (!state.room || !text.trim()) return;
+    try {
+      const res = await api.sendRoomMessage(state.room.id, text.trim());
+      if (res.message && !(state.room.messages || []).some((m) => m.id === res.message.id)) {
+        state.room.messages = [...(state.room.messages || []), res.message];
+        renderRoomChat();
+        cacheCurrentRoom();
+      }
+    } catch (err) {
+      showToast(err.message, err.status === 400 || err.status === 429 ? 'warn' : 'error');
+    }
+  };
+  $('#chat-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const input = $('#chat-input');
+    const txt = input.value.trim();
+    if (!txt) return;
+    input.value = '';
+    await sendChatText(txt);
+  });
+  $$('[data-qmsg]').forEach((chip) => chip.addEventListener('click', () => sendChatText(chip.dataset.qmsg)));
+
+  // Safety & Closeout
+  $('#cab-plate-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (!state.room) return;
+    try {
+      await api.updateCabPlate(state.room.id, $('#cab-plate-input').value.trim());
+      state.room.cab_plate = $('#cab-plate-input').value.trim();
+      renderSafetyBox();
+      cacheCurrentRoom();
+      showToast('Saved');
+    } catch (err) { showToast(err.message, 'error'); }
+  });
+  $('#btn-copy-safety').addEventListener('click', () => {
+    if (state.room) copyText(buildSafetySummary(state.room), 'Summary copied');
+  });
+  $('#btn-complete-room').addEventListener('click', async () => {
+    if (!state.room) return;
+    try {
+      await api.completeRoom(state.room.id);
+      showToast('Trip completed');
+      state.room = null;
+      localStorage.removeItem(STORAGE_KEYS.ROOM);
+      disconnectRoomSocket();
+      renderRoom();
+      await Promise.all([loadMyRadar({ silent: true }), loadPulse()]);
+    } catch (err) { showToast(err.message, 'error'); }
+  });
+  $('#btn-leave-room').addEventListener('click', async () => {
+    if (!state.room) return;
+    try {
+      await api.leaveRoom(state.room.id);
+      state.room = null;
+      localStorage.removeItem(STORAGE_KEYS.ROOM);
+      disconnectRoomSocket();
+      renderRoom();
+      await Promise.all([loadMyRadar({ silent: true }), loadPublicRides()]);
+    } catch (err) { showToast(err.message, 'error'); }
+  });
+  $('#btn-open-flag').addEventListener('click', openFlagModal);
+  $('#flag-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (!state.room) return;
+    try {
+      const res = await api.flagCoRider(state.room.id, $('#flag-target').value, $('#flag-reason').value);
+      closeModal('modal-flag');
+      showToast(res.message || 'Flagged');
+    } catch (err) { showToast(err.message, 'error'); }
+  });
+}
+
+bootstrap();

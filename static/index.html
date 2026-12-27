@@ -1,0 +1,711 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0f0e1a" />
+  <meta name="description" content="Privacy-first ride coordination from SSN Main Gate." />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>RideSync · SSN &amp; SNUC</title>
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="/static/icons/icon.svg" />
+  <link rel="apple-touch-icon" href="/static/icons/icon-192.png" />
+  <link rel="stylesheet" href="/static/css/app.css" />
+</head>
+<body>
+  <!-- Unified Zero-CDN SVG Icon Sprite -->
+  <svg class="hidden" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <symbol id="ico-pin" viewBox="0 0 24 24"><path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"/><circle cx="12" cy="10" r="3"/></symbol>
+      <symbol id="ico-crosshair" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="22" y1="12" x2="18" y2="12"/><line x1="6" y1="12" x2="2" y2="12"/><line x1="12" y1="6" x2="12" y2="2"/><line x1="12" y1="22" x2="12" y2="18"/></symbol>
+      <symbol id="ico-edit" viewBox="0 0 24 24"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></symbol>
+      <symbol id="ico-shield-check" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></symbol>
+      <symbol id="ico-shield" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/></symbol>
+      <symbol id="ico-db" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></symbol>
+      <symbol id="ico-logout" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></symbol>
+      <symbol id="ico-zap" viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></symbol>
+      <symbol id="ico-lock" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></symbol>
+      <symbol id="ico-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10Z"/></symbol>
+      <symbol id="ico-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></symbol>
+      <symbol id="ico-users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></symbol>
+      <symbol id="ico-route" viewBox="0 0 24 24"><circle cx="6" cy="19" r="3"/><path d="M9 19h8.5a3.5 3.5 0 0 0 0-7h-11a3.5 3.5 0 0 1 0-7H15"/><circle cx="18" cy="5" r="3"/></symbol>
+      <symbol id="ico-sliders" viewBox="0 0 24 24"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></symbol>
+      <symbol id="ico-refresh" viewBox="0 0 24 24"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></symbol>
+      <symbol id="ico-bell" viewBox="0 0 24 24"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></symbol>
+      <symbol id="ico-expand" viewBox="0 0 24 24"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></symbol>
+      <symbol id="ico-nav" viewBox="0 0 24 24"><polygon points="3 11 22 2 13 21 11 13 3 11"/></symbol>
+      <symbol id="ico-check" viewBox="0 0 24 24"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></symbol>
+      <symbol id="ico-chat" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2Z"/></symbol>
+      <symbol id="ico-send" viewBox="0 0 24 24"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></symbol>
+      <symbol id="ico-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
+      <symbol id="ico-share" viewBox="0 0 24 24"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></symbol>
+      <symbol id="ico-flag" viewBox="0 0 24 24"><path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1Z"/><line x1="4" y1="22" x2="4" y2="15"/></symbol>
+      <symbol id="ico-compass" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/></symbol>
+      <symbol id="ico-plus" viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></symbol>
+      <symbol id="ico-radar" viewBox="0 0 24 24"><path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9"/><path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5"/><circle cx="12" cy="12" r="2"/><path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5"/><path d="M19.1 4.9C23 8.8 23 15.1 19.1 19"/></symbol>
+      <symbol id="ico-x" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></symbol>
+      <symbol id="ico-pulse" viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></symbol>
+      <symbol id="ico-flame" viewBox="0 0 24 24"><path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z"/></symbol>
+      <symbol id="ico-car" viewBox="0 0 24 24"><path d="M19 17h2c.6 0 1-.4 1-1v-3c0-.9-.7-1.7-1.5-1.9C18.7 10.6 16 10 16 10s-1.3-1.4-2.2-2.3c-.5-.4-1.1-.7-1.8-.7H5c-.6 0-1.1.4-1.4.9l-1.4 2.9A3.7 3.7 0 0 0 2 12v4c0 .6.4 1 1 1h2"/><circle cx="7" cy="17" r="2"/><path d="M9 17h6"/><circle cx="17" cy="17" r="2"/></symbol>
+      <symbol id="ico-trash" viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></symbol>
+    </defs>
+  </svg>
+
+  <!-- ======================== 1. AUTH GATE ======================== -->
+  <section id="auth-view" class="gate-view hidden" aria-label="Sign in">
+    <div class="gate-card">
+      <div class="gate-brand">
+        <img src="/static/icons/icon.svg" alt="" width="54" height="54" class="gate-logo" />
+        <div>
+          <span class="kicker">SSN &amp; SNUC</span>
+          <h1>RideSync</h1>
+        </div>
+      </div>
+
+      <p class="gate-copy">
+        Share rides leaving SSN Main Gate. Zero personal data stored.
+      </p>
+
+      <div id="auth-error-banner" class="alert alert-danger hidden" role="alert"></div>
+
+      <a id="btn-ms-login" href="/auth/microsoft/login" class="btn btn-primary btn-lg btn-block">
+        <svg width="18" height="18" viewBox="0 0 21 21" aria-hidden="true">
+          <rect x="1" y="1" width="9" height="9" fill="#f25022"/>
+          <rect x="11" y="1" width="9" height="9" fill="#7fba00"/>
+          <rect x="1" y="11" width="9" height="9" fill="#00a4ef"/>
+          <rect x="11" y="11" width="9" height="9" fill="#ffb900"/>
+        </svg>
+        <span>Continue with Microsoft</span>
+      </a>
+
+      <p id="ms-unconfigured-note" class="hint mt-12 hidden">
+        Local mode — use the sandbox below.
+      </p>
+
+      <div id="dev-auth-panel" class="dev-panel hidden">
+        <div class="divider-label">Quick Sandbox Login</div>
+        <div class="quick-personas">
+          <button type="button" class="btn btn-ghost btn-sm" data-dev-email="ananya.snuc@snuchennai.edu.in" data-dev-alias="Student A">SNUC A</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-dev-email="rohan.snuc@snuchennai.edu.in" data-dev-alias="Student B">SNUC B</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-dev-email="kavya.ssn@ssn.edu.in" data-dev-alias="Student C">SSN C</button>
+        </div>
+        <details class="dev-custom-toggle mt-12">
+          <summary>Use custom campus email</summary>
+          <form id="dev-login-form" class="stack-sm mt-8">
+            <input type="email" id="dev-email" placeholder="you@snuchennai.edu.in" required autocomplete="off" />
+            <div class="row-gap">
+              <input type="text" id="dev-alias" placeholder="Alias (optional)" maxlength="24" autocomplete="off" />
+              <button type="submit" class="btn btn-secondary btn-sm">Enter</button>
+            </div>
+          </form>
+        </details>
+      </div>
+    </div>
+  </section>
+
+  <!-- ======================== 2. ONE-TIME GEOFENCE GATE ======================== -->
+  <section id="geo-view" class="gate-view hidden" aria-label="Campus location verification">
+    <div class="gate-card gate-center">
+      <div class="geo-ring" aria-hidden="true">
+        <svg class="ico ico-xl"><use href="#ico-pin"/></svg>
+      </div>
+
+      <h2>Verify you're on campus</h2>
+      <p class="gate-copy">
+        One-time check within <strong id="geo-radius-label">1.5 km</strong> of SSN / SNUC. Coordinates are discarded immediately.
+      </p>
+
+      <div id="geo-error-banner" class="alert alert-danger hidden" role="alert"></div>
+
+      <button type="button" id="btn-verify-location" class="btn btn-primary btn-lg btn-block">
+        <svg class="ico"><use href="#ico-crosshair"/></svg>
+        <span>Verify Location Once</span>
+      </button>
+
+      <button type="button" id="btn-dev-sim-geo" class="btn btn-ghost btn-sm btn-block mt-8 hidden">
+        Simulate Campus Location (Dev)
+      </button>
+
+      <div class="geo-footer">
+        <button type="button" id="btn-geo-skip" class="link-btn">Browse only</button>
+        <span class="dot-sep">·</span>
+        <button type="button" id="btn-geo-logout" class="link-btn">Sign out</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- ======================== 3. MAIN APP SHELL ======================== -->
+  <div id="app-shell" class="app-shell hidden">
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="topbar-left">
+          <img src="/static/icons/icon.svg" alt="" width="36" height="36" class="topbar-logo" />
+          <div class="topbar-brand-stack">
+            <span class="topbar-title">RideSync</span>
+            <button type="button" id="btn-edit-alias" class="alias-pill" title="Edit alias">
+              <span id="user-campus-badge" class="campus-tag">SNUC</span>
+              <span id="user-alias-text" class="alias-name">Student</span>
+              <svg class="ico ico-xs"><use href="#ico-edit"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="topbar-actions">
+          <button type="button" id="btn-geo-badge" class="icon-pill hidden" title="Campus verified">
+            <svg class="ico ico-sm"><use href="#ico-shield-check"/></svg>
+            <span id="geo-badge-text">On campus</span>
+          </button>
+          <button type="button" id="btn-data-audit" class="icon-btn" title="My Stored Data" aria-label="My Stored Data">
+            <svg class="ico ico-sm"><use href="#ico-db"/></svg>
+            <span class="btn-label-desktop">Data</span>
+          </button>
+          <button type="button" id="btn-logout" class="icon-btn" title="Sign out" aria-label="Sign out">
+            <svg class="ico ico-sm"><use href="#ico-logout"/></svg>
+            <span class="btn-label-desktop">Sign out</span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <div id="offline-banner" class="status-banner hidden" role="status">
+      <span>Offline — Active Ride Room cached locally.</span>
+    </div>
+
+    <div id="geo-reminder-banner" class="status-banner hidden" role="status">
+      <span>Verify campus location to post or join rides.</span>
+      <button type="button" id="btn-open-geo-gate" class="link-btn strong">Verify now</button>
+    </div>
+
+    <main class="app-main">
+      <!-- ==================== TAB 1: BROWSE (FRONT PAGE) ==================== -->
+      <section id="tab-browse" class="tab-panel" aria-label="Leaving SSN Main Gate">
+        <div class="browse-head">
+          <div>
+            <h2>Leaving SSN Main Gate</h2>
+          </div>
+          <div class="browse-toggles">
+            <button type="button" id="filter-quick-hop" class="chip chip-compact">
+              <svg class="ico ico-sm"><use href="#ico-zap"/></svg>
+              <span>Quick Hops</span>
+            </button>
+            <button type="button" id="filter-women-only" class="chip chip-compact">
+              <svg class="ico ico-sm"><use href="#ico-shield"/></svg>
+              <span>Women-Only</span>
+            </button>
+          </div>
+        </div>
+
+        <div id="pulse-banner" class="pulse-line hidden" aria-live="polite"></div>
+
+        <div id="browse-spot-chips" class="spot-strip" aria-label="Filter destination"></div>
+
+        <div id="browse-rides-list" class="rides-grid"></div>
+
+        <footer id="impact-footer" class="impact-footer hidden"></footer>
+      </section>
+
+      <!-- ==================== TAB 2: POST ==================== -->
+      <section id="tab-post" class="tab-panel narrow-panel hidden" aria-label="Post a ride leaving SSN Main Gate">
+        <div class="section-head">
+          <h2>Post a Ride</h2>
+          <p class="muted">Pickup at SSN Main Gate</p>
+        </div>
+
+        <div id="post-feedback" class="alert hidden" role="status"></div>
+
+        <form id="post-ride-form" class="post-form card">
+          <!-- Visibility -->
+          <div class="segmented-cards">
+            <label class="vis-option">
+              <input type="radio" name="visibility" value="PRIVATE_BEACON" checked />
+              <div class="vis-card">
+                <div class="vis-card-head">
+                  <svg class="ico ico-sm"><use href="#ico-lock"/></svg>
+                  <span>Private Beacon</span>
+                </div>
+                <span>Same-spot match only</span>
+              </div>
+            </label>
+            <label class="vis-option">
+              <input type="radio" name="visibility" value="PUBLIC_BOARD" />
+              <div class="vis-card">
+                <div class="vis-card-head">
+                  <svg class="ico ico-sm"><use href="#ico-globe"/></svg>
+                  <span>Public Board</span>
+                </div>
+                <span>Visible to campus</span>
+              </div>
+            </label>
+          </div>
+
+          <!-- Destination (Preset or Custom) -->
+          <div class="form-group">
+            <label class="field-label" for="post-spot">
+              <svg class="ico ico-sm"><use href="#ico-pin"/></svg>
+              <span>Destination</span>
+            </label>
+            <select id="post-spot" name="spot_code" required></select>
+            <div id="post-custom-wrap" class="hidden mt-8">
+              <input type="text" id="post-custom-dest" maxlength="48" placeholder="e.g. Besant Nagar, T Nagar" autocomplete="off" />
+            </div>
+          </div>
+
+          <!-- Preferred App -->
+          <div class="form-group">
+            <label class="field-label">
+              <svg class="ico ico-sm"><use href="#ico-car"/></svg>
+              <span>Preferred App</span>
+            </label>
+            <div id="post-app-pills" class="app-pills-grid" data-radio-group="preferred_app"></div>
+            <input type="hidden" name="preferred_app" id="post-preferred-app" value="ANY" />
+          </div>
+
+          <!-- Departure -->
+          <div class="form-group">
+            <label class="field-label">
+              <svg class="ico ico-sm"><use href="#ico-clock"/></svg>
+              <span>Departure</span>
+            </label>
+            <div id="post-time-presets" class="chips-wrap"></div>
+            <div class="datetime-grid mt-8">
+              <div class="form-group-tight">
+                <label class="sub-label" for="post-window-start">From</label>
+                <input type="datetime-local" id="post-window-start" name="window_start" required />
+              </div>
+              <div class="form-group-tight">
+                <label class="sub-label" for="post-window-end">To</label>
+                <input type="datetime-local" id="post-window-end" name="window_end" required />
+              </div>
+            </div>
+          </div>
+
+          <!-- Party & Seats -->
+          <div class="two-col">
+            <div class="form-group">
+              <label class="field-label">
+                <svg class="ico ico-sm"><use href="#ico-users"/></svg>
+                <span>Your Party</span>
+              </label>
+              <div class="pill-group" data-radio-group="party_size">
+                <button type="button" class="pill-btn active" data-val="1">1</button>
+                <button type="button" class="pill-btn" data-val="2">2</button>
+                <button type="button" class="pill-btn" data-val="3">3</button>
+              </div>
+              <input type="hidden" name="party_size" id="post-party-size" value="1" />
+            </div>
+            <div class="form-group">
+              <label class="field-label" for="post-total-seats">Total Seats</label>
+              <select id="post-total-seats" name="total_seats">
+                <option value="2">2</option>
+                <option value="3">3</option>
+                <option value="4" selected>4 (Sedan)</option>
+                <option value="5">5</option>
+                <option value="6">6 (SUV)</option>
+              </select>
+            </div>
+          </div>
+
+          <!-- Toggles -->
+          <div class="toggle-list">
+            <label class="switch-row">
+              <span class="switch-row-label">
+                <svg class="ico ico-sm"><use href="#ico-shield"/></svg>
+                <span>Women-Only</span>
+              </span>
+              <input type="checkbox" id="post-women-only" />
+            </label>
+            <label class="switch-row" id="enroute-toggle-row">
+              <span class="switch-row-label">
+                <svg class="ico ico-sm"><use href="#ico-route"/></svg>
+                <span>Allow 1 en-route stop</span>
+              </span>
+              <input type="checkbox" id="post-allow-enroute" />
+            </label>
+          </div>
+
+          <!-- Optional extras -->
+          <details class="more-options">
+            <summary>
+              <span class="summary-label">
+                <svg class="ico ico-sm"><use href="#ico-sliders"/></svg>
+                <span>More options</span>
+              </span>
+            </summary>
+            <div class="more-body stack-md">
+              <div class="two-col-stack">
+                <div class="form-group">
+                  <label class="field-label">Luggage</label>
+                  <div class="pill-group" data-radio-group="luggage_size">
+                    <button type="button" class="pill-btn active" data-val="SMALL">Small</button>
+                    <button type="button" class="pill-btn" data-val="CABIN">Cabin</button>
+                    <button type="button" class="pill-btn" data-val="LARGE">Large</button>
+                  </div>
+                  <input type="hidden" name="luggage_size" id="post-luggage-size" value="SMALL" />
+                </div>
+                <div class="form-group">
+                  <label class="field-label">Timing</label>
+                  <div class="pill-group" data-radio-group="timing_flex">
+                    <button type="button" class="pill-btn active" data-val="FLEXIBLE">Flex</button>
+                    <button type="button" class="pill-btn" data-val="STRICT">Strict</button>
+                  </div>
+                  <input type="hidden" name="timing_flex" id="post-timing-flex" value="FLEXIBLE" />
+                </div>
+              </div>
+
+              <div class="two-col-stack">
+                <div class="form-group">
+                  <label class="field-label" for="post-round-trip">Return note</label>
+                  <input type="text" id="post-round-trip" name="round_trip_return" placeholder="e.g. Sun 7 PM" maxlength="40" />
+                </div>
+                <div class="form-group">
+                  <label class="field-label" for="post-note">Short note</label>
+                  <input type="text" id="post-note" name="note" placeholder="e.g. 6E flight" maxlength="120" />
+                </div>
+              </div>
+            </div>
+          </details>
+
+          <input type="hidden" id="post-is-sprint" name="is_sprint_now" value="false" />
+
+          <button type="submit" id="btn-submit-ride" class="btn btn-primary btn-lg btn-block">
+            Emit Private Beacon
+          </button>
+        </form>
+      </section>
+
+      <!-- ==================== TAB 3: RADAR ==================== -->
+      <section id="tab-radar" class="tab-panel narrow-panel hidden" aria-label="My radar and requests">
+        <div class="section-head row-between">
+          <div>
+            <h2>Radar</h2>
+            <p class="muted" id="radar-poll-status">Your beacon &amp; matches</p>
+          </div>
+          <div class="row-gap">
+            <button type="button" id="btn-enable-notifs" class="icon-btn hidden" title="Enable match alerts" aria-label="Enable match alerts">
+              <svg class="ico ico-sm"><use href="#ico-bell"/></svg>
+            </button>
+            <button type="button" id="btn-refresh-radar" class="icon-btn" title="Refresh" aria-label="Refresh">
+              <svg class="ico ico-sm"><use href="#ico-refresh"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <div id="radar-my-ride"></div>
+
+        <div id="radar-incoming-wrap" class="radar-block hidden">
+          <h3 class="block-title">Incoming Requests</h3>
+          <div id="radar-incoming" class="stack"></div>
+        </div>
+        <div id="radar-merges-wrap" class="radar-block hidden">
+          <h3 class="block-title">Group Merge (2+2)</h3>
+          <div id="radar-merges" class="stack"></div>
+        </div>
+        <div id="radar-matches-wrap" class="radar-block hidden">
+          <h3 class="block-title">Same-Spot Matches</h3>
+          <div id="radar-matches" class="stack"></div>
+        </div>
+        <div id="radar-outgoing-wrap" class="radar-block hidden">
+          <h3 class="block-title">Sent Requests</h3>
+          <div id="radar-outgoing" class="stack"></div>
+        </div>
+        <div id="radar-waitlist-wrap" class="radar-block hidden">
+          <h3 class="block-title">Waitlist</h3>
+          <div id="radar-waitlist" class="stack"></div>
+        </div>
+      </section>
+
+      <!-- ==================== TAB 4: RIDE ROOM ==================== -->
+      <section id="tab-room" class="tab-panel narrow-panel hidden" aria-label="Active ride room">
+        <div id="room-empty" class="empty-card card">
+          <div class="empty-ico-wrap">
+            <svg class="ico ico-lg"><use href="#ico-lock"/></svg>
+          </div>
+          <h3>No active room</h3>
+          <p class="muted">Unlocked once a request, beacon ping, or merge is accepted.</p>
+          <div class="empty-actions">
+            <button type="button" class="btn btn-primary btn-sm" data-jump-tab="browse">Browse</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-jump-tab="post">Post</button>
+          </div>
+        </div>
+
+        <div id="room-active" class="hidden stack">
+          <div id="room-header-card" class="card"></div>
+
+          <!-- Pre-Departure "Still Going?" Check-In -->
+          <div id="room-checkin-bar" class="checkin-bar hidden">
+            <div>
+              <strong>Starting soon</strong>
+              <span class="hint">Confirm you're still going.</span>
+            </div>
+            <button type="button" id="btn-room-checkin" class="btn btn-primary btn-sm">Still Going</button>
+          </div>
+
+          <!-- Gate Handshake -->
+          <button type="button" id="btn-open-handshake" class="handshake-trigger">
+            <span id="handshake-swatch" class="handshake-swatch"></span>
+            <div class="handshake-trigger-text">
+              <span class="micro-label">GATE CODE · SSN MAIN GATE</span>
+              <strong id="handshake-code-preview">MINT FALCON · 482</strong>
+            </div>
+            <span class="handshake-cta">
+              <span>Expand</span>
+              <svg class="ico ico-sm"><use href="#ico-expand"/></svg>
+            </span>
+          </button>
+
+          <!-- Roll-Call -->
+          <div class="card">
+            <div class="card-head-row">
+              <h3>
+                <svg class="ico ico-sm"><use href="#ico-users"/></svg>
+                <span>Roll-Call</span>
+              </h3>
+              <span id="ws-status-pill" class="ws-pill">Connecting…</span>
+            </div>
+            <div class="rollcall-actions">
+              <button type="button" class="rc-btn" data-rollcall="HEADING">
+                <svg class="ico ico-sm"><use href="#ico-nav"/></svg>
+                <span>Heading</span>
+              </button>
+              <button type="button" class="rc-btn" data-rollcall="AT_PICKUP">
+                <svg class="ico ico-sm"><use href="#ico-pin"/></svg>
+                <span>At Gate</span>
+              </button>
+              <button type="button" class="rc-btn" data-rollcall="IN_CAB">
+                <svg class="ico ico-sm"><use href="#ico-check"/></svg>
+                <span>In Cab</span>
+              </button>
+              <button type="button" id="btn-delay-20" class="rc-btn rc-delay">
+                <svg class="ico ico-sm"><use href="#ico-clock"/></svg>
+                <span>+20m</span>
+              </button>
+            </div>
+            <div id="room-members-list" class="members-list"></div>
+          </div>
+
+          <!-- Chat -->
+          <div class="card">
+            <div class="card-head-row">
+              <h3>
+                <svg class="ico ico-sm"><use href="#ico-chat"/></svg>
+                <span>Chat</span>
+              </h3>
+              <span class="hint">Auto-wipes</span>
+            </div>
+            <div id="chat-messages" class="chat-messages" aria-live="polite"></div>
+            <div class="spot-strip mb-8">
+              <button type="button" class="chip chip-compact" data-qmsg="At SSN Main Gate">At Gate</button>
+              <button type="button" class="chip chip-compact" data-qmsg="Booking cab now">Booking cab</button>
+              <button type="button" class="chip chip-compact" data-qmsg="Running 5m late">5m late</button>
+              <button type="button" class="chip chip-compact" data-qmsg="Cab arrived!">Cab arrived</button>
+            </div>
+            <form id="chat-form" class="row-gap">
+              <input type="text" id="chat-input" placeholder="Message (no links/phones)..." maxlength="300" autocomplete="off" />
+              <button type="submit" class="btn btn-primary btn-sm" aria-label="Send message">
+                <svg class="ico ico-sm"><use href="#ico-send"/></svg>
+              </button>
+            </form>
+          </div>
+
+          <!-- Safety Share -->
+          <details class="card toolbox-card">
+            <summary>
+              <span class="summary-label">
+                <svg class="ico ico-sm"><use href="#ico-shield"/></svg>
+                <span>Safety Share</span>
+              </span>
+            </summary>
+            <div class="toolbox-body stack-sm">
+              <form id="cab-plate-form" class="row-gap">
+                <input type="text" id="cab-plate-input" placeholder="Cab plate (e.g. TN 07 CX 4821)" maxlength="24" />
+                <button type="submit" class="btn btn-secondary btn-sm">Save</button>
+              </form>
+              <pre id="safety-summary-preview" class="safety-preview"></pre>
+              <div class="two-col">
+                <button type="button" id="btn-copy-safety" class="btn btn-ghost btn-sm">
+                  <svg class="ico ico-sm"><use href="#ico-copy"/></svg>
+                  <span>Copy</span>
+                </button>
+                <a id="btn-wa-safety" href="#" target="_blank" rel="noopener noreferrer" class="btn btn-primary btn-sm">
+                  <svg class="ico ico-sm"><use href="#ico-share"/></svg>
+                  <span>WhatsApp</span>
+                </a>
+              </div>
+            </div>
+          </details>
+
+          <!-- Closeout -->
+          <div class="card stack-sm">
+            <button type="button" id="btn-complete-room" class="btn btn-primary btn-block">
+              <svg class="ico"><use href="#ico-check"/></svg>
+              <span>Trip Started · Close Room</span>
+            </button>
+            <div class="two-col">
+              <button type="button" id="btn-leave-room" class="btn btn-ghost btn-sm">
+                <svg class="ico ico-sm"><use href="#ico-logout"/></svg>
+                <span>Step Out</span>
+              </button>
+              <button type="button" id="btn-open-flag" class="btn btn-danger-ghost btn-sm">
+                <svg class="ico ico-sm"><use href="#ico-flag"/></svg>
+                <span>Flag Peer</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- ======================== RESPONSIVE 4-TAB NAV ======================== -->
+    <nav class="bottom-nav" aria-label="Main navigation">
+      <button type="button" class="nav-item active" data-tab="browse">
+        <svg class="ico ico-lg"><use href="#ico-compass"/></svg>
+        <span class="nav-label">Browse</span>
+      </button>
+      <button type="button" class="nav-item" data-tab="post">
+        <span class="nav-plus-circle">
+          <svg class="ico"><use href="#ico-plus"/></svg>
+        </span>
+        <span class="nav-label">Post</span>
+      </button>
+      <button type="button" class="nav-item" data-tab="radar">
+        <svg class="ico ico-lg"><use href="#ico-radar"/></svg>
+        <span class="nav-label">Radar</span>
+        <span id="nav-radar-badge" class="nav-badge hidden">0</span>
+      </button>
+      <button type="button" class="nav-item" data-tab="room">
+        <svg class="ico ico-lg"><use href="#ico-chat"/></svg>
+        <span class="nav-label">Room</span>
+        <span id="nav-room-dot" class="nav-dot hidden"></span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- ======================== MODALS ======================== -->
+  <div id="modal-request" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-req-title">
+    <div class="modal-sheet card">
+      <div class="modal-head">
+        <h3 id="modal-req-title">Request Seat</h3>
+        <button type="button" class="icon-close" data-close-modal="modal-request" aria-label="Close">
+          <svg class="ico"><use href="#ico-x"/></svg>
+        </button>
+      </div>
+      <p id="modal-req-subtitle" class="muted small"></p>
+      <form id="request-seat-form" class="stack-md mt-12">
+        <input type="hidden" id="req-ride-id" />
+        <input type="hidden" id="req-type" value="JOIN" />
+        <div class="two-col">
+          <div class="form-group">
+            <label class="field-label" for="req-party-size">Party</label>
+            <select id="req-party-size">
+              <option value="1">1 seat</option>
+              <option value="2">2 seats</option>
+              <option value="3">3 seats</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label class="field-label" for="req-luggage">Luggage</label>
+            <select id="req-luggage">
+              <option value="SMALL">Small</option>
+              <option value="CABIN">Cabin</option>
+              <option value="LARGE">Large</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-group" id="req-drop-group">
+          <label class="field-label" for="req-drop-spot">En-route drop (optional)</label>
+          <select id="req-drop-spot"></select>
+        </div>
+        <button type="submit" class="btn btn-primary btn-block">Send Request</button>
+      </form>
+    </div>
+  </div>
+
+  <div id="modal-audit" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-audit-title">
+    <div class="modal-sheet card">
+      <div class="modal-head">
+        <h3 id="modal-audit-title">
+          <svg class="ico ico-sm"><use href="#ico-db"/></svg>
+          <span>My Stored Data</span>
+        </h3>
+        <button type="button" class="icon-close" data-close-modal="modal-audit" aria-label="Close">
+          <svg class="ico"><use href="#ico-x"/></svg>
+        </button>
+      </div>
+      <div id="audit-geo-row" class="audit-geo-row">
+        <span id="audit-geo-status" class="small muted">Location status: —</span>
+        <button type="button" id="btn-audit-reverify" class="btn btn-secondary btn-sm">Re-verify</button>
+      </div>
+      <p class="muted small">Exact zero-PII record stored in SQLite:</p>
+      <pre id="audit-json-view" class="json-view">Loading…</pre>
+      <div class="danger-zone">
+        <button type="button" id="btn-delete-account" class="btn btn-danger btn-sm btn-block">
+          <svg class="ico ico-sm"><use href="#ico-trash"/></svg>
+          <span>Delete My Account &amp; Data</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <div id="modal-alias" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-alias-title">
+    <div class="modal-sheet card">
+      <div class="modal-head">
+        <h3 id="modal-alias-title">Display Alias</h3>
+        <button type="button" class="icon-close" data-close-modal="modal-alias" aria-label="Close">
+          <svg class="ico"><use href="#ico-x"/></svg>
+        </button>
+      </div>
+      <form id="alias-form" class="stack-md mt-12">
+        <input type="text" id="alias-input" minlength="2" maxlength="24" required placeholder="e.g. MintFalcon" />
+        <button type="submit" class="btn btn-primary btn-block">Save</button>
+      </form>
+    </div>
+  </div>
+
+  <div id="modal-flag" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-flag-title">
+    <div class="modal-sheet card">
+      <div class="modal-head">
+        <h3 id="modal-flag-title">
+          <svg class="ico ico-sm"><use href="#ico-flag"/></svg>
+          <span>Flag Peer</span>
+        </h3>
+        <button type="button" class="icon-close" data-close-modal="modal-flag" aria-label="Close">
+          <svg class="ico"><use href="#ico-x"/></svg>
+        </button>
+      </div>
+      <p class="muted small">Cooldown triggers only after ≥ 2 distinct peers flag the same rider.</p>
+      <form id="flag-form" class="stack-md mt-12">
+        <div class="form-group">
+          <label class="field-label" for="flag-target">Co-rider</label>
+          <select id="flag-target" required></select>
+        </div>
+        <div class="form-group">
+          <label class="field-label" for="flag-reason">Reason</label>
+          <select id="flag-reason">
+            <option value="NO_SHOW">No-show</option>
+            <option value="SPAM">Spam / fake post</option>
+            <option value="UNSAFE">Unsafe behavior</option>
+          </select>
+        </div>
+        <button type="submit" class="btn btn-danger btn-block">Submit Flag</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Full-Screen Gate Handshake -->
+  <div id="handshake-overlay" class="handshake-overlay hidden" role="dialog" aria-modal="true" aria-label="Gate Handshake">
+    <button type="button" id="btn-close-handshake" class="handshake-close">
+      <svg class="ico ico-sm"><use href="#ico-x"/></svg>
+      <span>Close</span>
+    </button>
+    <div class="handshake-center">
+      <span class="handshake-kicker">GATE HANDSHAKE · SSN MAIN GATE</span>
+      <div id="handshake-big-code" class="handshake-big-code">MINT FALCON · 482</div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script type="module" src="/static/js/app.js"></script>
+</body>
+</html>

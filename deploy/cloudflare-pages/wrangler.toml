@@ -1,0 +1,7 @@
+name = "ridesync"
+compatibility_date = "2026-01-01"
+pages_build_output_dir = "public"
+
+# Set ORIGIN_URL in the Cloudflare Pages dashboard (Settings -> Environment variables)
+# or via CLI: npx wrangler pages secret put ORIGIN_URL
+# Example value: https://13-233-45-67.sslip.io

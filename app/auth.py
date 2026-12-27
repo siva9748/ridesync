@@ -1,0 +1,678 @@
+"""Zero-PII Microsoft Entra ID (OIDC) & Local Campus Sandbox Authentication.
+
+Privacy Guarantee:
+- Requests strictly `openid email` scopes from Microsoft Entra ID (zero Mail, OneDrive, Teams, or Graph access).
+- Authorization Code flow + PKCE (S256) + signed one-time CSRF `state` cookie + ID-token `nonce`.
+- Verifies the ID token RS256 signature against Microsoft's JWKS using `cryptography`, and validates
+  `iss` (per-tenant v2.0 issuer), `tid` (consumer tenant rejected, optional tenant pinning), `aud`,
+  `exp`/`nbf`/`iat` and `nonce`.
+- Validates institutional domain (`@snuchennai.edu.in` / `@ssn.edu.in`).
+- Immediately computes `HMAC-SHA256("ms:" + tid + ":" + oid, APP_SECRET_PEPPER)` and discards the raw
+  email, name, claims and tokens (they never leave local scope and are never logged or stored).
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import math
+import re
+import secrets
+import time
+import unicodedata
+import urllib.parse
+from datetime import timedelta
+from typing import Any
+
+import httpx
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
+from starlette.requests import HTTPConnection
+from starlette.responses import Response
+
+from . import config
+from .database import Database, generate_default_alias, generate_id, iso_now, parse_iso, utcnow
+
+OIDC_SCOPE = "openid email"  # Strictly minimal OIDC — zero Graph / Mail / OneDrive access
+MICROSOFT_AUTHORITY = "https://login.microsoftonline.com"
+_CLOCK_SKEW_SECONDS = 120
+_JWKS_TTL_SECONDS = 3600
+_JWKS_MIN_REFRESH_SECONDS = 60
+_GUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+_ALIAS_ALLOWED_RE = re.compile(r"[^A-Za-z0-9 _.\-]")
+
+_session_signer = URLSafeTimedSerializer(config.SESSION_SECRET, salt="ridesync-session-v1")
+_oauth_signer = URLSafeTimedSerializer(config.SESSION_SECRET, salt="ridesync-oauth-v1")
+_jwks_cache: dict[str, Any] = {"keys": [], "fetched_at": 0.0}
+
+
+class AuthError(ValueError):
+    """Raised for any authentication failure. Message is safe to show to the user."""
+
+
+# ---------------------------------------------------------------------------
+# Hashing & domain validation
+# ---------------------------------------------------------------------------
+
+
+def compute_subject_hmac(raw_subject: str) -> str:
+    """Compute irreversible HMAC-SHA256 hash so no PII is ever persisted."""
+    normalized = raw_subject.strip().lower().encode("utf-8")
+    pepper = config.APP_SECRET_PEPPER.encode("utf-8")
+    return hmac.new(pepper, normalized, hashlib.sha256).hexdigest()
+
+
+def extract_campus_from_email(email: str) -> str | None:
+    """Validate that an email belongs to an allowed SSN/SNUC domain and return campus tag."""
+    if not isinstance(email, str):
+        return None
+    cleaned = email.strip().lower()
+    if len(cleaned) > 254 or cleaned.count("@") != 1 or any(c.isspace() for c in cleaned):
+        return None
+    local_part, domain = cleaned.split("@", 1)
+    if not local_part or not re.fullmatch(r"[a-z0-9._%+\-]+", local_part):
+        return None
+    if domain not in config.ALLOWED_DOMAINS:
+        return None
+    if domain == "snuchennai.edu.in" or domain.endswith(".snuchennai.edu.in"):
+        return "SNUC"
+    if domain == "ssn.edu.in" or domain.endswith(".ssn.edu.in"):
+        return "SSN"
+    return domain.split(".")[0].upper()[:12]
+
+
+def sanitize_alias(alias: str | None, *, required: bool = False) -> str | None:
+    """Normalize a user-chosen alias (2-24 chars of letters/digits/space/_ . -).
+
+    Returns None for empty input when not `required`; raises AuthError when invalid.
+    Aliases are display-only pseudonyms; HTML-significant characters are stripped.
+    """
+    raw = unicodedata.normalize("NFKC", alias or "")
+    cleaned = _ALIAS_ALLOWED_RE.sub("", raw)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()[: config.ALIAS_MAX_LENGTH].strip()
+    if not cleaned:
+        if required:
+            raise AuthError(f"Alias must be 2-{config.ALIAS_MAX_LENGTH} letters/digits.")
+        return None
+    if len(cleaned) < 2:
+        raise AuthError(f"Alias must be 2-{config.ALIAS_MAX_LENGTH} letters/digits.")
+    return cleaned
+
+
+def _b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(data: str) -> bytes:
+    rem = len(data) % 4
+    if rem:
+        data += "=" * (4 - rem)
+    return base64.urlsafe_b64decode(data.encode("ascii"))
+
+
+# ---------------------------------------------------------------------------
+# Microsoft Entra ID OIDC
+# ---------------------------------------------------------------------------
+
+
+def microsoft_redirect_uri() -> str:
+    return f"{config.APP_BASE_URL}/auth/microsoft/callback"
+
+
+def create_microsoft_login_url() -> tuple[str, str]:
+    """Generate a PKCE-hardened Entra ID authorization URL + signed state cookie value.
+
+    Store the second value with `set_oauth_state_cookie(response, value)`.
+    """
+    state = secrets.token_urlsafe(32)
+    nonce = secrets.token_urlsafe(32)
+    code_verifier = secrets.token_urlsafe(64)  # 86 chars (RFC 7636: 43-128)
+    code_challenge = _b64url_encode(hashlib.sha256(code_verifier.encode("ascii")).digest())
+
+    params = {
+        "client_id": config.AZURE_CLIENT_ID,
+        "response_type": "code",
+        "redirect_uri": microsoft_redirect_uri(),
+        "response_mode": "query",
+        "scope": OIDC_SCOPE,
+        "state": state,
+        "nonce": nonce,
+        "code_challenge": code_challenge,
+        "code_challenge_method": "S256",
+        "prompt": "select_account",
+    }
+    auth_url = (
+        f"{MICROSOFT_AUTHORITY}/{urllib.parse.quote(config.AZURE_TENANT_ID, safe='')}/oauth2/v2.0/authorize?"
+        + urllib.parse.urlencode(params)
+    )
+    signed_cookie = _oauth_signer.dumps(
+        {"state": state, "nonce": nonce, "code_verifier": code_verifier}
+    )
+    return auth_url, signed_cookie
+
+
+def set_oauth_state_cookie(response: Response, signed_value: str) -> None:
+    # SameSite=Lax is required: the callback is a top-level cross-site GET from Microsoft.
+    response.set_cookie(
+        key=config.OAUTH_STATE_COOKIE,
+        value=signed_value,
+        max_age=config.OAUTH_STATE_MAX_AGE_SECONDS,
+        httponly=True,
+        samesite="lax",
+        secure=config.COOKIE_SECURE,
+        path="/auth/microsoft",
+    )
+
+
+def clear_oauth_state_cookie(response: Response) -> None:
+    """Always call on the callback response (success or failure): the state is one-time."""
+    response.delete_cookie(
+        key=config.OAUTH_STATE_COOKIE,
+        path="/auth/microsoft",
+        secure=config.COOKIE_SECURE,
+        httponly=True,
+        samesite="lax",
+    )
+
+
+async def _fetch_microsoft_jwks(force_refresh: bool = False) -> list[dict[str, Any]]:
+    now = time.time()
+    age = now - _jwks_cache["fetched_at"]
+    if _jwks_cache["keys"] and (age < _JWKS_TTL_SECONDS) and not (
+        force_refresh and age > _JWKS_MIN_REFRESH_SECONDS
+    ):
+        return _jwks_cache["keys"]
+    url = f"{MICROSOFT_AUTHORITY}/{urllib.parse.quote(config.AZURE_TENANT_ID, safe='')}/discovery/v2.0/keys"
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(url)
+            resp.raise_for_status()
+            keys = resp.json().get("keys", [])
+    except (httpx.HTTPError, ValueError) as exc:
+        if _jwks_cache["keys"]:
+            return _jwks_cache["keys"]
+        raise AuthError("Could not reach Microsoft to verify sign-in. Try again shortly.") from exc
+    if not isinstance(keys, list):
+        raise AuthError("Microsoft returned an invalid signing key set.")
+    _jwks_cache["keys"] = keys
+    _jwks_cache["fetched_at"] = now
+    return keys
+
+
+def _decode_jwt_parts(id_token: str) -> tuple[dict, dict, bytes, bytes]:
+    if not isinstance(id_token, str):
+        raise AuthError("Malformed ID token")
+    parts = id_token.split(".")
+    if len(parts) != 3:
+        raise AuthError("Malformed ID token")
+    header_b64, payload_b64, sig_b64 = parts
+    try:
+        header = json.loads(_b64url_decode(header_b64))
+        payload = json.loads(_b64url_decode(payload_b64))
+        signature = _b64url_decode(sig_b64)
+    except (ValueError, UnicodeError) as exc:
+        raise AuthError("Malformed ID token") from exc
+    if not isinstance(header, dict) or not isinstance(payload, dict):
+        raise AuthError("Malformed ID token")
+    return header, payload, signature, f"{header_b64}.{payload_b64}".encode("ascii")
+
+
+def _validate_issuer_and_tenant(payload: dict[str, Any]) -> str:
+    tid = str(payload.get("tid") or "").lower()
+    if not _GUID_RE.match(tid):
+        raise AuthError("ID token is missing a valid tenant id.")
+    if tid == config.MICROSOFT_CONSUMER_TENANT_ID:
+        raise AuthError("Personal Microsoft accounts are not allowed. Use your campus account.")
+    if payload.get("iss") != f"{MICROSOFT_AUTHORITY}/{tid}/v2.0":
+        raise AuthError("Invalid token issuer.")
+    configured = config.AZURE_TENANT_ID.lower()
+    if configured not in config.MULTI_TENANT_ALIASES and configured != tid:
+        raise AuthError("Account belongs to an unexpected Microsoft tenant.")
+    if config.AZURE_ALLOWED_TENANT_IDS and tid not in config.AZURE_ALLOWED_TENANT_IDS:
+        raise AuthError("Account belongs to a Microsoft tenant that is not allowed.")
+    return tid
+
+
+def _verify_rs256_jwt(id_token: str, jwks: list[dict[str, Any]], expected_nonce: str) -> dict[str, Any]:
+    """Verify Microsoft OIDC RS256 ID token signature, iss/tid, aud, exp/nbf/iat and nonce."""
+    header, payload, signature, signing_input = _decode_jwt_parts(id_token)
+
+    if header.get("alg") != "RS256":
+        raise AuthError("Unsupported JWT signing algorithm")
+
+    kid = header.get("kid")
+    jwk = next((k for k in jwks if isinstance(k, dict) and kid and k.get("kid") == kid), None)
+    if not jwk:
+        raise AuthError("Signing key not found in Microsoft JWKS")
+    if jwk.get("kty") != "RSA" or jwk.get("use", "sig") != "sig":
+        raise AuthError("Unsupported signing key type")
+
+    try:
+        n = int.from_bytes(_b64url_decode(jwk["n"]), "big")
+        e = int.from_bytes(_b64url_decode(jwk["e"]), "big")
+        pub_key = rsa.RSAPublicNumbers(e, n).public_key()
+        pub_key.verify(signature, signing_input, padding.PKCS1v15(), hashes.SHA256())
+    except InvalidSignature as exc:
+        raise AuthError("ID token signature verification failed") from exc
+    except (KeyError, ValueError, TypeError) as exc:
+        raise AuthError("Invalid Microsoft signing key") from exc
+
+    now = int(time.time())
+    try:
+        exp = int(payload.get("exp", 0))
+        nbf = int(payload.get("nbf", 0) or 0)
+        iat = int(payload.get("iat", 0) or 0)
+    except (TypeError, ValueError) as exc:
+        raise AuthError("Invalid token timestamps") from exc
+    if exp <= 0 or exp < now - _CLOCK_SKEW_SECONDS:
+        raise AuthError("Microsoft ID token expired")
+    if nbf and nbf > now + _CLOCK_SKEW_SECONDS:
+        raise AuthError("Microsoft ID token not yet valid")
+    if iat and iat > now + _CLOCK_SKEW_SECONDS:
+        raise AuthError("Microsoft ID token issued in the future")
+
+    aud = payload.get("aud")
+    aud_ok = aud == config.AZURE_CLIENT_ID or (
+        isinstance(aud, list) and config.AZURE_CLIENT_ID in aud and len(aud) == 1
+    )
+    if not config.AZURE_CLIENT_ID or not aud_ok:
+        raise AuthError("Invalid token audience")
+
+    token_nonce = payload.get("nonce")
+    if not isinstance(token_nonce, str) or not expected_nonce or not hmac.compare_digest(
+        token_nonce.encode("utf-8"), expected_nonce.encode("utf-8")
+    ):
+        raise AuthError("OAuth nonce mismatch")
+
+    _validate_issuer_and_tenant(payload)
+    return payload
+
+
+async def exchange_microsoft_code(code: str, oauth_cookie: str, returned_state: str) -> tuple[str, str]:
+    """Exchange OAuth code for verified (subject_hmac, campus) and immediately discard PII.
+
+    Raises AuthError (subclass of ValueError) with a user-safe message on any failure.
+    """
+    if not (config.AZURE_CLIENT_ID and config.AZURE_CLIENT_SECRET):
+        raise AuthError("Microsoft sign-in is not configured on this server.")
+    if not code or not oauth_cookie or not returned_state:
+        raise AuthError("Login session expired. Please try signing in again.")
+    try:
+        saved = _oauth_signer.loads(oauth_cookie, max_age=config.OAUTH_STATE_MAX_AGE_SECONDS)
+    except (BadSignature, SignatureExpired) as exc:
+        raise AuthError("Login session expired. Please try signing in again.") from exc
+    if not isinstance(saved, dict) or not all(
+        isinstance(saved.get(k), str) and saved.get(k) for k in ("state", "nonce", "code_verifier")
+    ):
+        raise AuthError("Login session expired. Please try signing in again.")
+
+    if not hmac.compare_digest(saved["state"].encode("utf-8"), str(returned_state).encode("utf-8")):
+        raise AuthError("OAuth state verification failed.")
+
+    token_url = f"{MICROSOFT_AUTHORITY}/{urllib.parse.quote(config.AZURE_TENANT_ID, safe='')}/oauth2/v2.0/token"
+    try:
+        async with httpx.AsyncClient(timeout=12.0) as client:
+            resp = await client.post(
+                token_url,
+                data={
+                    "client_id": config.AZURE_CLIENT_ID,
+                    "client_secret": config.AZURE_CLIENT_SECRET,
+                    "grant_type": "authorization_code",
+                    "code": code,
+                    "redirect_uri": microsoft_redirect_uri(),
+                    "code_verifier": saved["code_verifier"],
+                    "scope": OIDC_SCOPE,
+                },
+                headers={"Accept": "application/json"},
+            )
+    except httpx.HTTPError as exc:
+        raise AuthError("Could not reach Microsoft to complete sign-in.") from exc
+    if resp.status_code != 200:
+        raise AuthError("Microsoft token exchange failed. Check Azure App Registration.")
+    try:
+        id_token = resp.json().get("id_token")
+    except ValueError as exc:
+        raise AuthError("Microsoft returned an invalid token response.") from exc
+    del resp  # drop access token / raw response from scope immediately
+    if not id_token:
+        raise AuthError("Microsoft did not return an ID token.")
+
+    header, _, _, _ = _decode_jwt_parts(id_token)
+    jwks = await _fetch_microsoft_jwks()
+    if not any(isinstance(k, dict) and k.get("kid") == header.get("kid") for k in jwks):
+        jwks = await _fetch_microsoft_jwks(force_refresh=True)  # key rotation
+    claims = _verify_rs256_jwt(id_token, jwks, saved["nonce"])
+
+    # Reject emails Microsoft marks as coming from an unverified domain (spoofing defence).
+    if claims.get("xms_edov") is False or str(claims.get("xms_edov", "")).lower() == "false":
+        raise AuthError("Your account email domain is not verified by Microsoft.")
+
+    # Extract email strictly in memory to verify campus domain, then discard.
+    email = claims.get("email") or claims.get("preferred_username") or ""
+    campus = extract_campus_from_email(email if isinstance(email, str) else "")
+    if not campus:
+        raise AuthError(
+            f"Only institutional accounts ({', '.join('@' + d for d in config.ALLOWED_DOMAINS)}) are allowed."
+        )
+
+    stable_sub = claims.get("oid") or claims.get("sub")
+    if not stable_sub:
+        raise AuthError("Microsoft did not return a stable account identifier.")
+    subject_hmac = compute_subject_hmac(f"ms:{claims['tid']}:{stable_sub}")
+    # Raw email, claims and tokens go out of scope here and are never stored or logged.
+    del email, claims, id_token
+    return subject_hmac, campus
+
+
+# ---------------------------------------------------------------------------
+# Dev Campus Sandbox (only when Microsoft auth is NOT configured)
+# ---------------------------------------------------------------------------
+
+
+def resolve_dev_login(email: str) -> tuple[str, str]:
+    """Validate a sandbox campus email and return (subject_hmac, campus). Email is discarded.
+
+    Uses the same HMAC-SHA256 pepper hashing as production, namespaced with `dev:` so sandbox
+    identities can never collide with (or take over) real Microsoft-backed accounts.
+    """
+    if not config.ENABLE_DEV_AUTH:
+        raise AuthError("Dev sandbox sign-in is disabled on this server.")
+    campus = extract_campus_from_email(email or "")
+    if not campus:
+        raise AuthError(
+            f"Use an institutional email ({', '.join('@' + d for d in config.ALLOWED_DOMAINS)})."
+        )
+    return compute_subject_hmac(f"dev:{email.strip().lower()}"), campus
+
+
+# ---------------------------------------------------------------------------
+# One-Time Campus Geofence Verification (Zero Stored GPS Coordinates)
+# ---------------------------------------------------------------------------
+
+
+def haversine_distance_m(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    """Great-circle distance in meters between two WGS-84 coordinates."""
+    r = 6_371_000.0
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlambda = math.radians(lng2 - lng1)
+    a = (
+        math.sin(dphi / 2.0) ** 2
+        + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2.0) ** 2
+    )
+    return 2.0 * r * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
+
+
+def get_geofence_expires_at(user: dict | None) -> str | None:
+    if not user:
+        return None
+    verified_at = parse_iso(user.get("geofence_verified_at"))
+    if not verified_at:
+        return None
+    exp = verified_at + timedelta(hours=config.GEOFENCE_VALID_HOURS)
+    return exp.isoformat() if exp > utcnow() else None
+
+
+def is_geofence_verified(user: dict | None) -> bool:
+    """Return True when the user's one-time campus geofence check is still fresh."""
+    return get_geofence_expires_at(user) is not None
+
+
+def verify_campus_geofence(
+    db: Database,
+    user_id: str,
+    lat: float,
+    lng: float,
+    accuracy_m: float | None = None,
+) -> tuple[dict, float]:
+    """Verify a one-time GPS ping is inside the SSN/SNUC campus geofence.
+
+    Raw coordinates and accuracy are evaluated strictly in memory and NEVER stored
+    or logged. Only `geofence_verified_at` (ISO UTC timestamp) is persisted.
+    Returns `(updated_user_dict, distance_m)`. Raises `AuthError` on invalid input
+    or out-of-geofence coordinates.
+    """
+    if not (math.isfinite(lat) and math.isfinite(lng)):
+        raise AuthError("Invalid location coordinates.")
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lng <= 180.0):
+        raise AuthError("Location coordinates out of bounds.")
+
+    if accuracy_m is not None:
+        if not math.isfinite(accuracy_m) or accuracy_m < 0:
+            raise AuthError("Invalid GPS accuracy value.")
+        if accuracy_m > config.CAMPUS_GEOFENCE_MAX_ACCURACY_M:
+            raise AuthError(
+                f"GPS signal is too weak indoors (~{int(round(accuracy_m))}m accuracy). "
+                f"Step near a window or outdoors for a lock within {config.CAMPUS_GEOFENCE_MAX_ACCURACY_M}m."
+            )
+
+    dist_m = haversine_distance_m(
+        lat, lng, config.CAMPUS_GEOFENCE_LAT, config.CAMPUS_GEOFENCE_LNG
+    )
+    # Discard raw input values immediately after computing distance
+    del lat, lng, accuracy_m
+
+    if dist_m > config.CAMPUS_GEOFENCE_RADIUS_M:
+        km = dist_m / 1000.0
+        radius_km = config.CAMPUS_GEOFENCE_RADIUS_M / 1000.0
+        raise AuthError(
+            f"Outside SSN/SNUC campus area (~{km:.1f} km away). "
+            f"You must be within {radius_km:.1f} km of campus to verify."
+        )
+
+    now_iso = iso_now()
+    with db.connection() as conn:
+        conn.execute(
+            "UPDATE anon_users SET geofence_verified_at = ? WHERE id = ?",
+            (now_iso, user_id),
+        )
+        row = conn.execute("SELECT * FROM anon_users WHERE id = ?", (user_id,)).fetchone()
+    if not row:
+        raise AuthError("User not found.")
+    return dict(row), dist_m
+
+
+# ---------------------------------------------------------------------------
+# Anonymous users & sessions
+# ---------------------------------------------------------------------------
+
+
+def upsert_anon_user(db: Database, subject_hmac: str, campus: str, custom_alias: str | None = None) -> dict:
+    """Create or fetch an anonymous user row containing zero PII.
+
+    An invalid custom alias is ignored here (login must not fail on a cosmetic field).
+    """
+    try:
+        clean_alias = sanitize_alias(custom_alias)
+    except AuthError:
+        clean_alias = None
+    with db.connection() as conn:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO anon_users (id, subject_hmac, campus, alias, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (generate_id("u"), subject_hmac, campus, clean_alias or generate_default_alias(), iso_now()),
+        )
+        row = conn.execute(
+            "SELECT * FROM anon_users WHERE subject_hmac = ?", (subject_hmac,)
+        ).fetchone()
+        if clean_alias and clean_alias != row["alias"]:
+            conn.execute("UPDATE anon_users SET alias = ? WHERE id = ?", (clean_alias, row["id"]))
+            row = conn.execute("SELECT * FROM anon_users WHERE id = ?", (row["id"],)).fetchone()
+        return dict(row)
+
+
+def update_alias(db: Database, user_id: str, alias: str) -> dict:
+    """Validate & persist a new alias. Raises AuthError (400) when invalid."""
+    clean = sanitize_alias(alias, required=True)
+    with db.connection() as conn:
+        conn.execute("UPDATE anon_users SET alias = ? WHERE id = ?", (clean, user_id))
+        row = conn.execute("SELECT * FROM anon_users WHERE id = ?", (user_id,)).fetchone()
+    if not row:
+        raise AuthError("User not found.")
+    return dict(row)
+
+
+def set_session_cookie(response: Response, user_id: str) -> None:
+    token = _session_signer.dumps({"uid": user_id})
+    response.set_cookie(
+        key=config.SESSION_COOKIE_NAME,
+        value=token,
+        max_age=config.SESSION_MAX_AGE_SECONDS,
+        httponly=True,
+        samesite="lax",
+        secure=config.COOKIE_SECURE,
+        path="/",
+    )
+
+
+def clear_session_cookie(response: Response) -> None:
+    response.delete_cookie(
+        key=config.SESSION_COOKIE_NAME,
+        path="/",
+        secure=config.COOKIE_SECURE,
+        httponly=True,
+        samesite="lax",
+    )
+
+
+def get_current_user(request: HTTPConnection, db: Database) -> dict | None:
+    """Resolve the session cookie for a Request OR WebSocket into the anon user row."""
+    cookie_val = request.cookies.get(config.SESSION_COOKIE_NAME)
+    if not cookie_val:
+        return None
+    try:
+        data = _session_signer.loads(cookie_val, max_age=config.SESSION_MAX_AGE_SECONDS)
+    except (BadSignature, SignatureExpired):
+        return None
+    user_id = data.get("uid") if isinstance(data, dict) else None
+    if not user_id or not isinstance(user_id, str):
+        return None
+    with db.connection() as conn:
+        row = conn.execute("SELECT * FROM anon_users WHERE id = ?", (user_id,)).fetchone()
+        return dict(row) if row else None
+
+
+def is_trusted_origin(conn: HTTPConnection) -> bool:
+    """CSRF / cross-site WebSocket defence-in-depth for state-changing requests.
+
+    Returns True when the Origin (or Referer) header is absent (non-browser clients, e.g. tests)
+    or matches APP_BASE_URL / the request's own host. Returns False for foreign origins.
+    """
+    origin = conn.headers.get("origin")
+    if not origin:
+        referer = conn.headers.get("referer")
+        if not referer:
+            return True
+        parsed = urllib.parse.urlsplit(referer)
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+    origin = origin.rstrip("/").lower()
+    if origin == "null":
+        return False
+    allowed = {config.APP_BASE_URL.lower()}
+    host = conn.headers.get("host")
+    if host:
+        allowed.add(f"http://{host}".lower())
+        allowed.add(f"https://{host}".lower())
+    return origin in allowed
+
+
+def build_data_audit_payload(db: Database, user: dict) -> dict:
+    """Return the exact stored footprint for the user ('Inspect My Stored Data').
+
+    Re-reads the row so the JSON mirrors precisely what SQLite holds right now.
+    """
+    with db.connection() as conn:
+        fresh = conn.execute("SELECT * FROM anon_users WHERE id = ?", (user["id"],)).fetchone()
+        u = dict(fresh) if fresh else dict(user)
+        active_ride = conn.execute(
+            """
+            SELECT id, visibility, spot_code, custom_spot_label, pickup_zone, preferred_app,
+                   party_size, total_seats, seats_taken, gender_pref, luggage_size, timing_flex,
+                   note, window_start, window_end, status, room_id, created_at, expires_at
+            FROM rides
+            WHERE creator_id = ? AND status IN ('ACTIVE', 'FULL')
+            ORDER BY created_at DESC
+            LIMIT 1
+            """,
+            (u["id"],),
+        ).fetchone()
+        room_membership = conn.execute(
+            """
+            SELECT rm.room_id, rm.role, rm.party_size, rm.drop_spot_code, rm.roll_call,
+                   rm.delay_minutes, r.status AS room_status, r.expires_at
+            FROM room_members rm
+            JOIN ride_rooms r ON r.id = rm.room_id
+            WHERE rm.user_id = ? AND r.status = 'OPEN'
+            ORDER BY rm.joined_at DESC
+            LIMIT 1
+            """,
+            (u["id"],),
+        ).fetchone()
+        counts = {
+            "rides_in_db": conn.execute(
+                "SELECT COUNT(*) FROM rides WHERE creator_id = ?", (u["id"],)
+            ).fetchone()[0],
+            "pending_requests": conn.execute(
+                "SELECT COUNT(*) FROM join_requests WHERE requester_id = ? AND status = 'PENDING'",
+                (u["id"],),
+            ).fetchone()[0],
+            "waitlist_watches": conn.execute(
+                "SELECT COUNT(*) FROM waitlist_entries WHERE user_id = ?", (u["id"],)
+            ).fetchone()[0],
+            "chat_messages_not_yet_purged": conn.execute(
+                "SELECT COUNT(*) FROM ephemeral_messages WHERE sender_id = ?", (u["id"],)
+            ).fetchone()[0],
+            "flags_you_filed": conn.execute(
+                "SELECT COUNT(*) FROM abuse_flags WHERE reporter_user_id = ?", (u["id"],)
+            ).fetchone()[0],
+        }
+
+    return {
+        "privacy_guarantee": {
+            "email_stored": False,
+            "real_name_stored": False,
+            "phone_number_stored": False,
+            "gps_location_stored": False,
+            "geofence_check": (
+                f"One-time ping within {config.CAMPUS_GEOFENCE_RADIUS_M}m; "
+                "coordinates discarded immediately"
+            ),
+            "microsoft_tokens_stored": False,
+            "microsoft_graph_access": f"NONE ({OIDC_SCOPE} only)",
+            "identity": "HMAC-SHA256(Microsoft tenant+object id, server pepper) — irreversible",
+            "ride_ttl": f"Rides/beacons hard-deleted within {config.RIDE_MAX_TTL_HOURS}h",
+            "message_ttl": f"Auto-deleted {config.POST_TRIP_PURGE_HOURS}h after trip",
+            "abuse_flag_ttl": f"Deleted after {config.CONSENSUS_FLAG_WINDOW_DAYS} days",
+        },
+        "exact_db_record": {
+            "anon_id": u["id"],
+            "subject_hmac_preview": f"{u['subject_hmac'][:12]}... (irreversible SHA-256 HMAC)",
+            "campus": u["campus"],
+            "alias": u["alias"],
+            "completed_rides": u["completed_rides"],
+            "spam_strikes": u["spam_strikes"],
+            "cooldown_until": u.get("cooldown_until"),
+            "late_cancels": u.get("late_cancels", 0),
+            "spot_switches_1h": u.get("spot_switches_1h", 0),
+            "switch_cooldown_until": u.get("switch_cooldown_until"),
+            "spot_switch_window_start": u.get("spot_switch_window_start"),
+            "last_spot_code": u.get("last_spot_code"),
+            "last_spot_at": u.get("last_spot_at"),
+            "late_cancel_window_start": u.get("late_cancel_window_start"),
+            "last_strike_at": u.get("last_strike_at"),
+            "geofence_verified": is_geofence_verified(u),
+            "geofence_verified_at": u.get("geofence_verified_at"),
+            "geofence_expires_at": get_geofence_expires_at(u),
+            "created_at": u.get("created_at"),
+            "active_ride_or_beacon": dict(active_ride) if active_ride else None,
+            "active_ride_room": dict(room_membership) if room_membership else None,
+            "related_row_counts": counts,
+        },
+    }

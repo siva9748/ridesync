@@ -1,0 +1,10 @@
+carpool.db*
+ridesync.db
+ridesync.db-wal
+ridesync.db-shm
+.env
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/

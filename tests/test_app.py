@@ -695,7 +695,7 @@ class CarpoolPWATestSuite(unittest.TestCase):
         sw = client.get("/sw.js")
         self.assertEqual(sw.status_code, 200)
         self.assertEqual(sw.headers.get("service-worker-allowed"), "/")
-        self.assertIn("ridesync-shell-v15", sw.text)
+        self.assertIn("ridesync-shell-v16", sw.text)
         self.assertIn("helpers.js", sw.text)
         self.assertIn("demo.js", sw.text)
 

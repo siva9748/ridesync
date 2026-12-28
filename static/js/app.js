@@ -216,7 +216,7 @@ function applyTheme(theme) {
   document.documentElement.dataset.theme = isDark ? 'dark' : 'light';
   try { localStorage.setItem(STORAGE_KEYS.THEME, isDark ? 'dark' : 'light'); } catch { /* ignore */ }
   const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.setAttribute('content', isDark ? '#111211' : '#f5f5f2');
+  if (meta) meta.setAttribute('content', isDark ? '#1b1d1c' : '#f5f5f2');
   const ico = $('#theme-ico-svg');
   if (ico) ico.innerHTML = `<use href="#ico-${isDark ? 'sun' : 'moon'}"/>`;
 }

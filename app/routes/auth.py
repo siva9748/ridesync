@@ -20,11 +20,14 @@ from .common import (
 
 
 async def auth_config(request: Request) -> JSONResponse:
-    user = auth.get_current_user(request, get_db(request))
+    db = get_db(request)
+    user = auth.get_current_user(request, db)
     return JSONResponse(
         {
             "regex_login_enabled": True,
+            "require_snuc_email": config.REQUIRE_SNUC_EMAIL,
             "snuc_email_hint": "Official SNUC college mail",
+            "announcement": db.get_setting("announcement", ""),
             "microsoft_auth_configured": config.MICROSOFT_AUTH_CONFIGURED,
             "dev_auth_enabled": config.ENABLE_DEV_AUTH,
             "allowed_domains": list(config.ALLOWED_DOMAINS),

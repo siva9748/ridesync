@@ -3,12 +3,13 @@
  * remain accessible even with weak signal at SSN Main Gate.
  */
 
-const CACHE_NAME = 'ridesync-shell-v8';
+const CACHE_NAME = 'ridesync-shell-v9';
 const SHELL_ASSETS = [
   '/',
   '/manifest.webmanifest',
   '/static/css/app.css',
   '/static/js/api.js',
+  '/static/js/demo.js',
   '/static/js/helpers.js',
   '/static/js/app.js',
   '/static/icons/icon.svg',

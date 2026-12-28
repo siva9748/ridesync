@@ -5,11 +5,12 @@
  */
 
 import { api, RoomSocket } from './api.js';
+import { demoApi, getDemoUser, initDemoSandbox, switchDemoUser } from './demo.js';
 import { buildSafetySummary, buildWhatsAppBridge } from './helpers.js';
 
 const STORAGE_KEYS = {
-  CATALOG: 'ridesync_catalog_v8',
-  ROOM: 'ridesync_active_room_v8',
+  CATALOG: 'ridesync_catalog_v9',
+  ROOM: 'ridesync_active_room_v9',
 };
 
 const SNUC_EMAIL_RE = /^[a-zA-Z][a-zA-Z.]*[0-9]{8}@snuchennai\.edu\.in$/i;
@@ -18,6 +19,7 @@ const INDIAN_MOBILE_RE = /^[6-9][0-9]{9}$/;
 const RADAR_POLL_MS = 18000;
 
 const state = {
+  demoMode: false,
   authConfig: null,
   user: null,
   catalog: null,
@@ -26,6 +28,7 @@ const state = {
     spot_code: '',
     ride_id: '',
     search: '',
+    women_only: false,
   },
   publicRides: [],
   pulse: null,
@@ -42,6 +45,8 @@ const state = {
   roomSocket: null,
   offline: !navigator.onLine,
 };
+
+const svc = () => (state.demoMode ? demoApi : api);
 
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => Array.from(document.querySelectorAll(sel));
@@ -237,15 +242,46 @@ async function bootstrap() {
 }
 
 function showAuthGate(cfg) {
+  state.demoMode = false;
   stopRadarPolling();
   disconnectRoomSocket();
   state.user = null;
   $('#app-shell').classList.add('hidden');
   $('#geo-view').classList.add('hidden');
+  $('#demo-banner').classList.add('hidden');
   $('#auth-view').classList.remove('hidden');
+
+  const requireEmail = Boolean(cfg?.require_snuc_email);
+  $('#login-email-group').classList.toggle('hidden', !requireEmail);
+  $('#login-email').required = requireEmail;
+  $('#login-copy').textContent = requireEmail
+    ? 'Share rides leaving SSN Main Gate. Sign in with your official SNUC college mail and mobile number.'
+    : 'Share rides leaving SSN Main Gate. Enter your mobile number to connect with matched co-riders.';
 
   const msBtn = $('#btn-ms-login');
   if (msBtn) msBtn.classList.toggle('hidden', !cfg?.microsoft_auth_configured);
+}
+
+function renderAnnouncementBanner() {
+  const ann = (state.authConfig?.announcement || '').trim();
+  const banner = $('#announcement-banner');
+  if (!banner) return;
+  if (ann && !state.demoMode) {
+    $('#announcement-text').textContent = ann;
+    banner.classList.remove('hidden');
+  } else {
+    banner.classList.add('hidden');
+  }
+}
+
+async function enterDemoMode() {
+  state.demoMode = true;
+  const demoUser = initDemoSandbox();
+  $('#demo-banner').classList.remove('hidden');
+  $('#demo-active-label').textContent = demoUser.alias;
+  await enterApp(demoUser);
+  switchTab('browse', { syncCloud: false });
+  showToast('Demo Sandbox active — zero cloud data affected');
 }
 
 function showGeoGate() {
@@ -277,19 +313,20 @@ async function enterApp(user, offlineOnly = false) {
   $('#geo-view').classList.add('hidden');
   $('#app-shell').classList.remove('hidden');
   renderUserHeader();
+  renderAnnouncementBanner();
   if (!offlineOnly) {
     await refreshAllData();
     // Restore cloud-saved tab when no deep link filter was specified
     const hasDeepFilter = Boolean(state.browseFilters.spot_code || state.browseFilters.ride_id);
     const savedTab = user.last_active_tab;
-    if (!hasDeepFilter && savedTab && savedTab !== 'browse') {
+    if (!state.demoMode && !hasDeepFilter && savedTab && savedTab !== 'browse') {
       if (savedTab === 'room' && !state.room) {
         switchTab('browse', { syncCloud: false });
       } else {
         switchTab(savedTab, { syncCloud: false });
       }
     }
-    startRadarPolling();
+    if (!state.demoMode) startRadarPolling();
   }
 }
 
@@ -362,11 +399,8 @@ function populateCatalogControls() {
   const cat = state.catalog;
   if (!cat) return;
 
-  const apps = cat.preferred_apps || [
-    { code: 'ANY', label: 'Any' },
-    { code: 'UBER', label: 'Uber' },
-    { code: 'OLA', label: 'Ola' },
-    { code: 'RAPIDO', label: 'Rapido' },
+  const apps = [
+    { code: 'TAXI', label: 'Taxi' },
     { code: 'AUTO', label: 'Auto' },
   ];
   $('#post-app-pills').innerHTML = apps
@@ -375,6 +409,7 @@ function populateCatalogControls() {
         `<button type="button" class="pill-btn ${i === 0 ? 'active' : ''}" data-val="${escapeHtml(a.code)}">${escapeHtml(a.label)}</button>`
     )
     .join('');
+  $('#post-preferred-app').value = 'TAXI';
 
   $('#post-time-presets').innerHTML = (cat.bell_presets || [])
     .map((p) => `<button type="button" class="chip" data-time-preset="${escapeHtml(p.code)}">${escapeHtml(p.label)}</button>`)
@@ -409,7 +444,7 @@ function switchTab(tabName, { syncCloud = true } = {}) {
   state.activeTab = tabName;
   $$('.tab-panel').forEach((p) => p.classList.toggle('hidden', p.id !== `tab-${tabName}`));
   $$('.nav-item').forEach((btn) => btn.classList.toggle('active', btn.dataset.tab === tabName));
-  if (syncCloud && state.user && !state.offline) {
+  if (syncCloud && !state.demoMode && state.user && !state.offline) {
     state.user.last_active_tab = tabName;
     api.updateCloudState({ last_active_tab: tabName }).catch(() => {});
   }
@@ -421,7 +456,7 @@ function switchTab(tabName, { syncCloud = true } = {}) {
 /* ======================== TAB 1: BROWSE ======================== */
 async function loadPulse() {
   try {
-    state.pulse = await api.getPulse();
+    state.pulse = await svc().getPulse();
     renderPulse();
   } catch { /* ignore */ }
 }
@@ -454,9 +489,10 @@ function renderPulse() {
 
 async function loadPublicRides() {
   try {
-    const data = await api.getPublicRides({
+    const data = await svc().getPublicRides({
       spot_code: state.browseFilters.spot_code,
       ride_id: state.browseFilters.ride_id,
+      women_only: state.browseFilters.women_only,
     });
     state.publicRides = data.rides || [];
     renderPublicRides();
@@ -468,12 +504,10 @@ async function loadPublicRides() {
 function renderRideTags(r) {
   const tags = [];
   if (r.is_sprint_now) tags.push(`<span class="tag tag-accent">${icon('zap')} Now</span>`);
-  if (r.preferred_app && r.preferred_app !== 'ANY') {
-    tags.push(`<span class="tag">${icon('car')} ${escapeHtml(r.preferred_app_label || r.preferred_app)}</span>`);
-  }
-  if (r.timing_flex === 'STRICT') tags.push(`<span class="tag tag-warn">${icon('clock')} Strict</span>`);
+  const vehicleLabel = r.preferred_app === 'AUTO' ? 'Auto' : 'Taxi';
+  tags.push(`<span class="tag">${icon('car')} ${escapeHtml(vehicleLabel)}</span>`);
+  if (r.gender_pref === 'WOMEN_ONLY') tags.push(`<span class="tag tag-pink">${icon('shield')} Women-Only</span>`);
   if (r.party_size >= 2) tags.push(`<span class="tag">${icon('users')} ${r.party_size} together</span>`);
-  if (r.round_trip_return) tags.push(`<span class="tag">Return ${escapeHtml(r.round_trip_return)}</span>`);
   return tags.join('');
 }
 
@@ -577,15 +611,15 @@ async function handleCreateRide(e) {
   const payload = {
     visibility: 'PUBLIC_BOARD',
     destination,
-    preferred_app: $('#post-preferred-app').value || 'ANY',
+    vehicle_type: $('#post-preferred-app').value || 'TAXI',
+    preferred_app: $('#post-preferred-app').value || 'TAXI',
     allow_enroute: false,
     party_size: partySize,
     total_seats: totalSeats,
-    gender_pref: 'ANY',
-    luggage_size: $('#post-luggage-size').value,
-    timing_flex: $('#post-timing-flex').value,
+    gender_pref: $('#post-women-only').checked ? 'WOMEN_ONLY' : 'ANY',
+    luggage_size: 'SMALL',
+    timing_flex: 'FLEXIBLE',
     is_sprint_now: isSprint,
-    round_trip_return: $('#post-round-trip').value.trim() || null,
     note: $('#post-note').value.trim() || null,
     ride_time: startDate.toISOString(),
     window_start: startDate.toISOString(),
@@ -595,9 +629,10 @@ async function handleCreateRide(e) {
   const btn = $('#btn-submit-ride');
   btn.disabled = true;
   try {
-    const res = await api.createRide(payload);
+    const res = await svc().createRide(payload);
     showToast(res.replaced_previous ? 'Updated your active ride.' : 'Ride posted!');
     $('#post-note').value = '';
+    $('#post-women-only').checked = false;
     await Promise.all([loadMyRadar({ silent: true }), loadPublicRides(), loadPulse()]);
     switchTab('radar');
   } catch (err) {
@@ -612,7 +647,7 @@ async function handleCreateRide(e) {
 /* ======================== TAB 3: MY RIDES ======================== */
 async function loadMyRadar({ silent = false } = {}) {
   try {
-    state.radar = await api.getMyRadar();
+    state.radar = await svc().getMyRadar();
     const signalCount =
       (state.radar.incoming_requests?.length || 0) +
       (state.radar.merge_suggestions?.length || 0);
@@ -745,12 +780,14 @@ function renderRadar() {
 /* ======================== TAB 4: RIDE ROOM ======================== */
 async function loadActiveRoom() {
   try {
-    const data = await api.getActiveRoom();
+    const data = await svc().getActiveRoom();
     state.room = data.room || null;
-    try {
-      if (state.room) localStorage.setItem(STORAGE_KEYS.ROOM, JSON.stringify(state.room));
-      else localStorage.removeItem(STORAGE_KEYS.ROOM);
-    } catch { /* ignore */ }
+    if (!state.demoMode) {
+      try {
+        if (state.room) localStorage.setItem(STORAGE_KEYS.ROOM, JSON.stringify(state.room));
+        else localStorage.removeItem(STORAGE_KEYS.ROOM);
+      } catch { /* ignore */ }
+    }
     renderRoom();
     syncRoomSocket();
   } catch (err) {
@@ -760,6 +797,12 @@ async function loadActiveRoom() {
 }
 
 function syncRoomSocket() {
+  if (state.demoMode) {
+    disconnectRoomSocket();
+    const pill = $('#ws-status-pill');
+    if (pill) { pill.className = 'ws-pill live'; pill.textContent = '● Demo Live'; }
+    return;
+  }
   if (!state.room || state.offline) { disconnectRoomSocket(); return; }
   if (state.roomSocket && state.roomSocket.roomId === state.room.id) return;
   disconnectRoomSocket();
@@ -994,17 +1037,18 @@ function openFlagModal() {
 
 /* ======================== EVENTS ======================== */
 function bindGlobalEvents() {
-  // Primary SNUC Email Regex + Phone Number Login
+  // Primary Phone (+ Optional SNUC Email) Login
   $('#snuc-login-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const errBox = $('#auth-error-banner');
     errBox.classList.add('hidden');
 
+    const requireEmail = Boolean(state.authConfig?.require_snuc_email);
     const email = $('#login-email').value.trim();
     const rawPhone = $('#login-phone').value.trim();
     const alias = $('#login-alias').value.trim();
 
-    if (!SNUC_EMAIL_RE.test(email)) {
+    if ((requireEmail || email) && !SNUC_EMAIL_RE.test(email)) {
       errBox.textContent = 'Please enter your official SNUC college mail.';
       errBox.classList.remove('hidden');
       return;
@@ -1029,11 +1073,29 @@ function bindGlobalEvents() {
     }
   });
 
+  // 2-User Zero-Cloud Demo Mode Sandbox
+  $('#btn-enter-demo').addEventListener('click', enterDemoMode);
+  $('#btn-demo-switch').addEventListener('click', async () => {
+    if (!state.demoMode) return;
+    const nextUser = switchDemoUser();
+    state.user = nextUser;
+    $('#demo-active-label').textContent = nextUser.alias;
+    renderUserHeader();
+    await refreshAllData();
+    showToast(`Switched to ${nextUser.alias}`);
+  });
+  $('#btn-demo-exit').addEventListener('click', () => {
+    state.demoMode = false;
+    state.room = null;
+    showAuthGate(state.authConfig || {});
+    showToast('Exited Demo Sandbox');
+  });
+
   // Update phone number inside Profile modal
   $('#phone-update-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     try {
-      const res = await api.updatePhone($('#profile-phone-input').value.trim());
+      const res = await svc().updatePhone($('#profile-phone-input').value.trim());
       state.user = res.user;
       showToast('Mobile number updated');
     } catch (err) { showToast(err.message, 'error'); }
@@ -1059,7 +1121,7 @@ function bindGlobalEvents() {
   $('#alias-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     try {
-      const res = await api.updateAlias($('#alias-input').value.trim());
+      const res = await svc().updateAlias($('#alias-input').value.trim());
       state.user = res.user;
       renderUserHeader();
       showToast('Alias updated');
@@ -1068,8 +1130,8 @@ function bindGlobalEvents() {
   $('#btn-delete-account').addEventListener('click', async () => {
     if (!window.confirm('Delete your account, active rides, and room memberships permanently?')) return;
     try {
-      await api.deleteMe();
-      localStorage.removeItem(STORAGE_KEYS.ROOM);
+      await svc().deleteMe();
+      if (!state.demoMode) localStorage.removeItem(STORAGE_KEYS.ROOM);
       state.room = null;
       closeModal('modal-profile');
       showAuthGate(state.authConfig || { dev_auth_enabled: true });
@@ -1077,8 +1139,8 @@ function bindGlobalEvents() {
     } catch (err) { showToast(err.message, 'error'); }
   });
   $('#btn-logout').addEventListener('click', async () => {
-    try { await api.logout(); } catch { /* ignore */ }
-    localStorage.removeItem(STORAGE_KEYS.ROOM);
+    try { await svc().logout(); } catch { /* ignore */ }
+    if (!state.demoMode) localStorage.removeItem(STORAGE_KEYS.ROOM);
     state.room = null;
     closeModal('modal-profile');
     showAuthGate(state.authConfig || { dev_auth_enabled: true });
@@ -1110,10 +1172,16 @@ function bindGlobalEvents() {
     if (e.target.classList.contains('modal-backdrop')) e.target.classList.add('hidden');
   });
 
-  // Tab 1 Search & Pulse
+  // Tab 1 Search, Women-Only toggle & Pulse
   $('#browse-search').addEventListener('input', (e) => {
     state.browseFilters.search = e.target.value;
     renderPublicRides();
+  });
+  $('#filter-women-only').addEventListener('click', (e) => {
+    state.browseFilters.women_only = !state.browseFilters.women_only;
+    e.currentTarget.classList.toggle('active', state.browseFilters.women_only);
+    e.currentTarget.setAttribute('aria-pressed', String(state.browseFilters.women_only));
+    loadPublicRides();
   });
   $('#pulse-banner').addEventListener('click', (e) => {
     const chip = e.target.closest('[data-pulse-spot]');
@@ -1134,21 +1202,21 @@ function bindGlobalEvents() {
         const ride = state.publicRides.find((r) => r.id === rideId);
         if (ride) prefillSecondGroup(ride);
       } else if (action === 'waitlist') {
-        if (onWaitlist === 'true') await api.leaveWaitlist(rideId);
-        else await api.joinWaitlist(rideId);
+        if (onWaitlist === 'true') await svc().leaveWaitlist(rideId);
+        else await svc().joinWaitlist(rideId);
         await Promise.all([loadPublicRides(), loadMyRadar({ silent: true })]);
       } else if (action === 'heartbeat') {
-        await api.heartbeatRide(rideId);
+        await svc().heartbeatRide(rideId);
         showToast('Still active');
         await loadMyRadar({ silent: true });
       } else if (action === 'wa-bridge' && state.radar.my_ride) {
         await copyText(buildWhatsAppBridge(state.radar.my_ride), 'Share link copied');
       } else if (action === 'cancel-ride') {
-        const res = await api.deleteRide(rideId);
+        const res = await svc().deleteRide(rideId);
         showToast(res.message || 'Cancelled');
         await Promise.all([loadMyRadar({ silent: true }), loadPublicRides(), loadActiveRoom()]);
       } else if (action === 'quick-request') {
-        await api.requestRide(rideId, {
+        await svc().requestRide(rideId, {
           request_type: reqType || 'BEACON_PING',
           party_size: state.radar.my_ride?.party_size || 1,
           luggage_size: state.radar.my_ride?.luggage_size || 'SMALL',
@@ -1156,11 +1224,11 @@ function bindGlobalEvents() {
         showToast('Request sent');
         await loadMyRadar({ silent: true });
       } else if (action === 'respond-req') {
-        const res = await api.respondRequest(reqId, decision);
+        const res = await svc().respondRequest(reqId, decision);
         await Promise.all([loadMyRadar({ silent: true }), loadActiveRoom(), loadPublicRides()]);
         if (decision === 'ACCEPT' && res.room_id) switchTab('room');
       } else if (action === 'cancel-req') {
-        await api.cancelRequest(reqId);
+        await svc().cancelRequest(reqId);
         await loadMyRadar({ silent: true });
       }
     } catch (err) {
@@ -1173,7 +1241,7 @@ function bindGlobalEvents() {
   $('#request-seat-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     try {
-      await api.requestRide($('#req-ride-id').value, {
+      await svc().requestRide($('#req-ride-id').value, {
         request_type: $('#req-type').value || 'JOIN',
         party_size: Number($('#req-party-size').value) || 1,
         luggage_size: $('#req-luggage').value || 'SMALL',
@@ -1225,7 +1293,7 @@ function bindGlobalEvents() {
   $('#btn-room-checkin').addEventListener('click', async () => {
     if (!state.room) return;
     try {
-      await api.checkInRoom(state.room.id);
+      await svc().checkInRoom(state.room.id);
       const me = (state.room.members || []).find((m) => m.is_me);
       if (me) me.checked_in = true;
       renderRoomCheckin();
@@ -1237,24 +1305,28 @@ function bindGlobalEvents() {
   $$('[data-rollcall]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       if (!state.room) return;
-      try { await api.updateRollCall(state.room.id, btn.dataset.rollcall, 0); }
-      catch (err) { showToast(err.message, 'error'); }
+      try {
+        await svc().updateRollCall(state.room.id, btn.dataset.rollcall, 0);
+        if (state.demoMode) await loadActiveRoom();
+      } catch (err) { showToast(err.message, 'error'); }
     });
   });
   $('#btn-delay-20').addEventListener('click', async () => {
     if (!state.room) return;
-    try { await api.updateRollCall(state.room.id, 'DELAYED', 20); }
-    catch (err) { showToast(err.message, 'error'); }
+    try {
+      await svc().updateRollCall(state.room.id, 'DELAYED', 20);
+      if (state.demoMode) await loadActiveRoom();
+    } catch (err) { showToast(err.message, 'error'); }
   });
 
   const sendChatText = async (text) => {
     if (!state.room || !text.trim()) return;
     try {
-      const res = await api.sendRoomMessage(state.room.id, text.trim());
+      const res = await svc().sendRoomMessage(state.room.id, text.trim());
       if (res.message && !(state.room.messages || []).some((m) => m.id === res.message.id)) {
         state.room.messages = [...(state.room.messages || []), res.message];
         renderRoomChat();
-        cacheCurrentRoom();
+        if (!state.demoMode) cacheCurrentRoom();
       }
     } catch (err) {
       showToast(err.message, err.status === 400 || err.status === 429 ? 'warn' : 'error');
@@ -1275,10 +1347,10 @@ function bindGlobalEvents() {
     e.preventDefault();
     if (!state.room) return;
     try {
-      await api.updateCabPlate(state.room.id, $('#cab-plate-input').value.trim());
+      await svc().updateCabPlate(state.room.id, $('#cab-plate-input').value.trim());
       state.room.cab_plate = $('#cab-plate-input').value.trim();
       renderSafetyBox();
-      cacheCurrentRoom();
+      if (!state.demoMode) cacheCurrentRoom();
       showToast('Saved');
     } catch (err) { showToast(err.message, 'error'); }
   });
@@ -1288,10 +1360,10 @@ function bindGlobalEvents() {
   $('#btn-complete-room').addEventListener('click', async () => {
     if (!state.room) return;
     try {
-      await api.completeRoom(state.room.id);
+      await svc().completeRoom(state.room.id);
       showToast('Trip completed');
       state.room = null;
-      localStorage.removeItem(STORAGE_KEYS.ROOM);
+      if (!state.demoMode) localStorage.removeItem(STORAGE_KEYS.ROOM);
       disconnectRoomSocket();
       renderRoom();
       await Promise.all([loadMyRadar({ silent: true }), loadPulse()]);
@@ -1300,9 +1372,9 @@ function bindGlobalEvents() {
   $('#btn-leave-room').addEventListener('click', async () => {
     if (!state.room) return;
     try {
-      await api.leaveRoom(state.room.id);
+      await svc().leaveRoom(state.room.id);
       state.room = null;
-      localStorage.removeItem(STORAGE_KEYS.ROOM);
+      if (!state.demoMode) localStorage.removeItem(STORAGE_KEYS.ROOM);
       disconnectRoomSocket();
       renderRoom();
       await Promise.all([loadMyRadar({ silent: true }), loadPublicRides()]);
@@ -1313,7 +1385,7 @@ function bindGlobalEvents() {
     e.preventDefault();
     if (!state.room) return;
     try {
-      const res = await api.flagCoRider(state.room.id, $('#flag-target').value, $('#flag-reason').value);
+      const res = await svc().flagCoRider(state.room.id, $('#flag-target').value, $('#flag-reason').value);
       closeModal('modal-flag');
       showToast(res.message || 'Flagged');
     } catch (err) { showToast(err.message, 'error'); }

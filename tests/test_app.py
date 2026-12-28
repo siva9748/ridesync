@@ -228,7 +228,7 @@ class CarpoolPWATestSuite(unittest.TestCase):
         cat = TestClient(self.app).get("/api/catalog").json()
         self.assertEqual([z["code"] for z in cat["pickup_zones"]], ["SSN_MAIN_GATE"])
         self.assertEqual(cat["default_pickup_zone"], "SSN_MAIN_GATE")
-        self.assertEqual([a["code"] for a in cat["preferred_apps"]], ["ANY", "UBER", "OLA", "RAPIDO", "AUTO"])
+        self.assertEqual([a["code"] for a in cat["preferred_apps"]], ["TAXI", "AUTO"])
         self.assertNotIn("est_solo_fare", cat["spots"][0])
 
         ws, we = self._window(90, 30)
@@ -663,12 +663,16 @@ class CarpoolPWATestSuite(unittest.TestCase):
         self.assertEqual(root.headers.get("x-content-type-options"), "nosniff")
         self.assertEqual(root.headers.get("referrer-policy"), "no-referrer")
 
-        # SVG sprite present; removed UI elements absent; final touch-ups present
+        # SVG sprite present; removed UI elements absent; v3 touch-ups present
         self.assertIn('<symbol id="ico-pin"', root.text)
         self.assertIn("Open Rides", root.text)
         self.assertIn("Official SNUC college mail", root.text)
         self.assertIn("My Rides", root.text)
         self.assertIn('id="btn-profile"', root.text)
+        self.assertIn('id="filter-women-only"', root.text)
+        self.assertIn('id="post-women-only"', root.text)
+        self.assertIn("Vehicle Type", root.text)
+        self.assertIn("Try Demo Mode", root.text)
         for gone in (
             "Fare Split",
             "UPI QR",
@@ -678,22 +682,24 @@ class CarpoolPWATestSuite(unittest.TestCase):
             "split.js",
             "26150014",
             "Private Beacon",
-            "Women-Only",
             "Allow 1 en-route stop",
             "My Stored Data",
+            "More options",
         ):
             self.assertNotIn(gone, root.text, gone)
 
         sw = client.get("/sw.js")
         self.assertEqual(sw.status_code, 200)
         self.assertEqual(sw.headers.get("service-worker-allowed"), "/")
-        self.assertIn("ridesync-shell-v8", sw.text)
+        self.assertIn("ridesync-shell-v9", sw.text)
         self.assertIn("helpers.js", sw.text)
+        self.assertIn("demo.js", sw.text)
 
         for asset in (
             "/manifest.webmanifest",
             "/static/css/app.css",
             "/static/js/api.js",
+            "/static/js/demo.js",
             "/static/js/helpers.js",
             "/static/js/app.js",
             "/static/icons/icon.svg",
@@ -935,12 +941,46 @@ class CarpoolPWATestSuite(unittest.TestCase):
         )
         simple_post = d.post(
             "/api/rides",
-            json={"destination": "Tambaram Station", "ride_time": ws},
+            json={"destination": "Tambaram Station", "ride_time": ws, "vehicle_type": "TAXI", "gender_pref": "WOMEN_ONLY"},
         )
         self.assertEqual(simple_post.status_code, 201, simple_post.text)
         created_ride = simple_post.json()["ride"]
         self.assertEqual(created_ride["visibility"], "PUBLIC_BOARD")
         self.assertEqual(created_ride["spot_short"], "Tambaram Station")
+        self.assertEqual(created_ride["preferred_app"], "TAXI")
+        self.assertEqual(created_ride["gender_pref"], "WOMEN_ONLY")
+
+        # Phone-only login works when REQUIRE_SNUC_EMAIL is False
+        e = TestClient(self.app)
+        phone_only = e.post("/api/auth/login", json={"phone": "9555544444", "alias": "PhoneUser"})
+        self.assertEqual(phone_only.status_code, 200, phone_only.text)
+        self.assertEqual(phone_only.json()["user"]["alias"], "PhoneUser")
+
+    # ------------------------------------------------------------------
+    # 11. Localhost-Only Admin Panel (Overview, Announcement, Backup, Moderation)
+    # ------------------------------------------------------------------
+
+    def test_admin_panel_overview_announcement_and_backup(self) -> None:
+        from app.admin_server import create_admin_app
+
+        admin_client = TestClient(create_admin_app(db_path=self.db_path))
+        self.assertEqual(admin_client.get("/").status_code, 200)
+
+        # Broadcast announcement shows up in main app /api/auth/config
+        ann_res = admin_client.post("/admin/api/announcement", json={"announcement": "Heavy rain at Main Gate!"})
+        self.assertEqual(ann_res.status_code, 200)
+        cfg = TestClient(self.app).get("/api/auth/config").json()
+        self.assertEqual(cfg["announcement"], "Heavy rain at Main Gate!")
+
+        # Overview returns live stats
+        ov = admin_client.get("/admin/api/overview").json()
+        self.assertIn("stats", ov)
+        self.assertEqual(ov["announcement"], "Heavy rain at Main Gate!")
+
+        # Backup downloads a real SQLite 3 database binary
+        bk = admin_client.get("/admin/api/backup")
+        self.assertEqual(bk.status_code, 200)
+        self.assertTrue(bk.content.startswith(b"SQLite format 3\x00"))
 
 
 if __name__ == "__main__":

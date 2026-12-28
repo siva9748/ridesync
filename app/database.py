@@ -115,7 +115,7 @@ CREATE TABLE IF NOT EXISTS rides (
     corridor TEXT NOT NULL,
     allow_enroute INTEGER NOT NULL DEFAULT 0,
     pickup_zone TEXT NOT NULL DEFAULT 'SSN_MAIN_GATE',
-    preferred_app TEXT NOT NULL DEFAULT 'ANY' CHECK(preferred_app IN ('ANY', 'UBER', 'OLA', 'RAPIDO', 'AUTO')),
+    preferred_app TEXT NOT NULL DEFAULT 'TAXI' CHECK(preferred_app IN ('TAXI', 'AUTO', 'ANY', 'UBER', 'OLA', 'RAPIDO')),
     party_size INTEGER NOT NULL DEFAULT 1 CHECK(party_size >= 1),
     total_seats INTEGER NOT NULL DEFAULT 4 CHECK(total_seats >= 1),
     seats_taken INTEGER NOT NULL DEFAULT 1 CHECK(seats_taken >= 0),
@@ -209,6 +209,12 @@ CREATE TABLE IF NOT EXISTS abuse_flags (
 CREATE TABLE IF NOT EXISTS campus_impact (
     id INTEGER PRIMARY KEY CHECK(id = 1),
     rides_completed INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS site_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
 );
 
 INSERT OR IGNORE INTO campus_impact (id, rides_completed) VALUES (1, 0);
@@ -389,12 +395,18 @@ class Database:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
 
         # Rebuild legacy tables that still carry removed NOT NULL columns (`rides.mode`, `ride_rooms.direction`)
+        # or older `preferred_app` CHECK constraints missing `'TAXI'`.
         ride_cols = {row["name"] for row in conn.execute("PRAGMA table_info(rides)")}
         room_cols = {row["name"] for row in conn.execute("PRAGMA table_info(ride_rooms)")}
-        if "mode" in ride_cols or "direction" in room_cols:
+        rides_ddl_row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='rides'"
+        ).fetchone()
+        rides_ddl = rides_ddl_row["sql"] if rides_ddl_row and rides_ddl_row["sql"] else ""
+        needs_rides_rebuild = ("mode" in ride_cols) or ("'TAXI'" not in rides_ddl)
+        if needs_rides_rebuild or "direction" in room_cols:
             conn.execute("PRAGMA foreign_keys = OFF;")
             try:
-                if "mode" in ride_cols:
+                if needs_rides_rebuild:
                     conn.execute(
                         f"""
                         CREATE TABLE rides_new (
@@ -407,7 +419,7 @@ class Database:
                             corridor TEXT NOT NULL,
                             allow_enroute INTEGER NOT NULL DEFAULT 0,
                             pickup_zone TEXT NOT NULL DEFAULT 'SSN_MAIN_GATE',
-                            preferred_app TEXT NOT NULL DEFAULT 'ANY' CHECK(preferred_app IN ('ANY', 'UBER', 'OLA', 'RAPIDO', 'AUTO')),
+                            preferred_app TEXT NOT NULL DEFAULT 'TAXI' CHECK(preferred_app IN ('TAXI', 'AUTO', 'ANY', 'UBER', 'OLA', 'RAPIDO')),
                             party_size INTEGER NOT NULL DEFAULT 1 CHECK(party_size >= 1),
                             total_seats INTEGER NOT NULL DEFAULT 4 CHECK(total_seats >= 1),
                             seats_taken INTEGER NOT NULL DEFAULT 1 CHECK(seats_taken >= 0),
@@ -489,6 +501,22 @@ class Database:
                     conn.execute("CREATE INDEX IF NOT EXISTS idx_rooms_expires ON ride_rooms(expires_at)")
             finally:
                 conn.execute("PRAGMA foreign_keys = ON;")
+
+    def get_setting(self, key: str, default: str = "") -> str:
+        with self.connection() as conn:
+            row = conn.execute("SELECT value FROM site_settings WHERE key = ?", (key,)).fetchone()
+            return str(row["value"]) if row else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        with self.connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO site_settings (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """,
+                (key, str(value or "").strip(), iso_now()),
+            )
 
     def record_user_action(
         self,

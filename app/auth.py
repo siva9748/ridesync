@@ -401,20 +401,26 @@ def normalize_indian_phone(phone: str) -> tuple[str, str]:
 
 def resolve_snuc_regex_login(
     db: Database,
-    email: str,
+    email: str | None,
     phone: str,
     custom_alias: str | None = None,
 ) -> dict:
-    """Sign in or register using SNUC email regex + phone number (no OTP).
+    """Sign in or register using phone number + optional SNUC email regex (no OTP).
 
-    Anti-impersonation: if the email hash already exists with a registered phone_hmac,
-    the submitted phone must match or login is rejected with 403.
-    The raw email is hashed immediately and discarded.
+    When `config.REQUIRE_SNUC_EMAIL` is True (or when an email is supplied), validates
+    the SNUC email format and derives `subject_hmac` from it (enforcing email+phone match
+    on returning accounts). When `REQUIRE_SNUC_EMAIL` is False and email is omitted,
+    derives `subject_hmac` directly from the normalized phone hash.
     """
-    clean_email = validate_snuc_email_regex(email)
     normalized_phone, phone_hmac = normalize_indian_phone(phone)
-    subject_hmac = compute_subject_hmac(f"snuc:{clean_email}")
-    del clean_email  # Never stored or logged
+    raw_email = (email or "").strip()
+
+    if config.REQUIRE_SNUC_EMAIL or raw_email:
+        clean_email = validate_snuc_email_regex(raw_email)
+        subject_hmac = compute_subject_hmac(f"snuc:{clean_email}")
+        del clean_email  # Never stored or logged
+    else:
+        subject_hmac = phone_hmac
 
     try:
         clean_alias = sanitize_alias(custom_alias)

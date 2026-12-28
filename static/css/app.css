@@ -320,18 +320,21 @@ select:focus-visible {
 .icon-pill {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 5px;
   background: var(--ok-bg);
   color: var(--ok-text);
   border: 1px solid rgba(52, 211, 153, 0.35);
   border-radius: var(--radius-pill);
-  padding: 6px 11px;
+  padding: 7px 9px;
   font-family: inherit;
   font-size: 0.78rem;
   font-weight: 700;
   cursor: pointer;
   white-space: nowrap;
+  flex-shrink: 0;
 }
+#geo-badge-text { display: none; }
 
 .icon-btn {
   display: inline-flex;
@@ -453,22 +456,32 @@ select:focus-visible {
 
 input[type="text"],
 input[type="email"],
+input[type="tel"],
+input[type="search"],
 input[type="number"],
 input[type="datetime-local"],
+textarea,
 select {
   width: 100%;
   min-width: 0;
   background: var(--bg-input);
   color: var(--text-primary);
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-strong);
   border-radius: var(--radius-sm);
   padding: 12px 13px;
   font-family: inherit;
   font-size: 1rem;
   outline: none;
-  transition: border-color 0.15s ease;
+  appearance: none;
+  -webkit-appearance: none;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
-input:focus, select:focus { border-color: var(--accent); }
+textarea { resize: vertical; min-height: 76px; }
+input:focus, textarea:focus, select:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(255, 107, 74, 0.14);
+}
+input::placeholder, textarea::placeholder { color: var(--text-muted); opacity: 0.85; }
 
 /* ======================== CARDS, TAGS, ALERTS ======================== */
 .card {
@@ -718,6 +731,12 @@ input:focus, select:focus { border-color: var(--accent); }
   display: grid;
   grid-template-columns: repeat(3, 1fr);
   gap: 8px;
+}
+
+.vehicle-pills-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
 }
 
 .pill-group { display: flex; gap: 7px; }
@@ -1136,11 +1155,12 @@ input:focus, select:focus { border-color: var(--accent); }
   flex-shrink: 0;
 }
 .profile-btn-name {
-  max-width: 110px;
+  max-width: 90px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.profile-btn .campus-tag { display: none; }
 
 .profile-section {
   display: flex;
@@ -1159,9 +1179,16 @@ input:focus, select:focus { border-color: var(--accent); }
   border-top: 1px solid var(--border);
 }
 
+.browse-search-row {
+  display: flex;
+  align-items: stretch;
+  gap: 10px;
+  margin-bottom: 16px;
+}
 .search-bar-wrap {
   position: relative;
-  margin-bottom: 14px;
+  flex: 1;
+  min-width: 0;
 }
 .search-bar-ico {
   position: absolute;
@@ -1173,7 +1200,52 @@ input:focus, select:focus { border-color: var(--accent); }
 }
 .search-bar-input {
   width: 100%;
-  padding-left: 40px !important;
+  height: 100%;
+  padding: 11px 14px 11px 40px !important;
+  border-radius: var(--radius-pill) !important;
+  background: var(--bg-card) !important;
+  border: 1px solid var(--border-strong) !important;
+}
+.chip-women {
+  padding: 0 14px;
+  border-radius: var(--radius-pill);
+  flex-shrink: 0;
+}
+.chip-women.active {
+  background: var(--pink-bg);
+  color: var(--pink-text);
+  border-color: rgba(244, 114, 182, 0.45);
+}
+
+.demo-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 9px 16px;
+  background: rgba(255, 107, 74, 0.14);
+  border-bottom: 1px solid var(--accent-border);
+  font-size: 0.86rem;
+}
+.demo-banner-info, .demo-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.announcement-banner {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 10px 16px;
+  background: var(--amber-soft);
+  border-bottom: 1px solid rgba(255, 190, 85, 0.32);
+  color: var(--amber-text);
+  font-size: 0.88rem;
+  font-weight: 600;
+  text-align: center;
 }
 
 .danger-zone {
@@ -1260,6 +1332,10 @@ input:focus, select:focus { border-color: var(--accent); }
   .datetime-grid { grid-template-columns: 1fr 1fr; }
   .two-col-stack { grid-template-columns: 1fr 1fr; }
   .alias-name { max-width: 180px; }
+  #geo-badge-text { display: inline; }
+  .icon-pill { padding: 6px 11px; }
+  .profile-btn .campus-tag { display: inline-block; }
+  .profile-btn-name { max-width: 130px; }
 }
 
 @media (min-width: 600px) {

@@ -158,10 +158,10 @@ async def create_ride(request: Request) -> JSONResponse:
             return json_error("Select a valid destination or enter a custom destination.", 400)
         corridor = SPOTS_BY_CODE[spot_code].corridor
 
-    preferred_app = str(body.get("preferred_app") or "ANY").strip().upper()
+    preferred_app = str(body.get("vehicle_type") or body.get("preferred_app") or "TAXI").strip().upper()
     if preferred_app not in config.PREFERRED_APPS:
         return json_error(
-            f"Invalid preferred_app. Choose one of {', '.join(config.PREFERRED_APPS)}.", 400
+            f"Invalid vehicle type. Choose one of {', '.join(config.VEHICLE_TYPES)}.", 400
         )
 
     gender_pref = str(body.get("gender_pref") or "ANY").strip().upper()

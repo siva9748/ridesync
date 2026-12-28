@@ -31,13 +31,17 @@ PICKUP_ZONES: tuple[dict[str, str], ...] = (
 DEFAULT_PICKUP_ZONE = PICKUP_ZONES[0]["code"]
 
 PREFERRED_APPS: tuple[dict[str, str], ...] = (
-    {"code": "ANY", "label": "Any"},
-    {"code": "UBER", "label": "Uber"},
-    {"code": "OLA", "label": "Ola"},
-    {"code": "RAPIDO", "label": "Rapido"},
+    {"code": "TAXI", "label": "Taxi"},
     {"code": "AUTO", "label": "Auto"},
 )
-PREFERRED_APP_LABELS: dict[str, str] = {p["code"]: p["label"] for p in PREFERRED_APPS}
+PREFERRED_APP_LABELS: dict[str, str] = {
+    "TAXI": "Taxi",
+    "AUTO": "Auto",
+    "ANY": "Taxi",
+    "UBER": "Taxi",
+    "OLA": "Taxi",
+    "RAPIDO": "Auto",
+}
 
 SPOTS: tuple[Spot, ...] = (
     # Quick Hops (< 10 km) — everyday weekday trips

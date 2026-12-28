@@ -130,14 +130,18 @@ GEOFENCE_RATE_WINDOW_MINUTES = _env_int("GEOFENCE_RATE_WINDOW_MINUTES", 10)
 ENFORCE_GEOFENCE = _env_bool("ENFORCE_GEOFENCE", True)
 
 # Product Constants
-PREFERRED_APPS = ("ANY", "UBER", "OLA", "RAPIDO", "AUTO")
+VEHICLE_TYPES = ("TAXI", "AUTO")
+PREFERRED_APPS = ("TAXI", "AUTO", "ANY", "UBER", "OLA", "RAPIDO")
 CUSTOM_SPOT_MAX_LENGTH = 48
 CHECKIN_WINDOW_MINUTES = 30
+REQUIRE_SNUC_EMAIL = _env_bool("REQUIRE_SNUC_EMAIL", False)
 SNUC_EMAIL_REGEX = r"^[a-zA-Z][a-zA-Z.]*[0-9]{8}@snuchennai\.edu\.in$"
 INDIAN_MOBILE_REGEX = r"^[6-9][0-9]{9}$"
 VALID_TABS = ("browse", "post", "radar", "room")
 ACTION_LOG_RETENTION_DAYS = _env_int("ACTION_LOG_RETENTION_DAYS", 14)
 ACTION_LOG_MAX_RETURN = _env_int("ACTION_LOG_MAX_RETURN", 50)
+ADMIN_HOST = _env_str("ADMIN_HOST", "127.0.0.1")
+ADMIN_PORT = _env_int("ADMIN_PORT", 8081)
 
 # Anti-Spam & Lifecycle Constants (easy to tune in one place)
 MAX_SPOT_SWITCHES_PER_HOUR = 2

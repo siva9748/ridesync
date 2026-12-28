@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#0f0e1a" />
-  <meta name="description" content="Privacy-first ride coordination from SSN Main Gate." />
+  <meta name="theme-color" content="#f5f5f2" />
+  <meta name="description" content="Peer-to-peer ride coordination from SSN Main Gate." />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <title>RideSync · SSN &amp; SNUC</title>
@@ -53,6 +53,8 @@
       <symbol id="ico-mail" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></symbol>
       <symbol id="ico-user" viewBox="0 0 24 24"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></symbol>
       <symbol id="ico-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></symbol>
+      <symbol id="ico-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></symbol>
+      <symbol id="ico-moon" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></symbol>
     </defs>
   </svg>
 
@@ -60,7 +62,7 @@
   <section id="auth-view" class="gate-view hidden" aria-label="Sign in">
     <div class="gate-card">
       <div class="gate-brand">
-        <img src="/static/icons/icon.svg" alt="" width="54" height="54" class="gate-logo" />
+        <img src="/static/icons/icon.svg" alt="" width="48" height="48" class="gate-logo" />
         <div>
           <span class="kicker">SNUC · KALAVAKKAM</span>
           <h1>RideSync</h1>
@@ -68,52 +70,67 @@
       </div>
 
       <p class="gate-copy" id="login-copy">
-        Share rides leaving SSN Main Gate. Enter your mobile number to connect with matched co-riders.
+        Share rides leaving SSN Main Gate. Enter your mobile number to continue.
       </p>
 
       <div id="auth-error-banner" class="alert alert-danger hidden" role="alert"></div>
 
       <form id="snuc-login-form" class="stack-md">
-        <div class="form-group hidden" id="login-email-group">
-          <label class="field-label" for="login-email">
-            <svg class="ico ico-sm"><use href="#ico-mail"/></svg>
-            <span>Official SNUC college mail</span>
-          </label>
-          <input
-            type="email"
-            id="login-email"
-            autocomplete="email"
-          />
+        <!-- Step 1: Mobile Number (+ optional SNUC email when enabled) -->
+        <div id="login-step-phone" class="stack-md">
+          <div class="form-group hidden" id="login-email-group">
+            <label class="field-label" for="login-email">Official SNUC college mail</label>
+            <input type="email" id="login-email" autocomplete="email" />
+          </div>
+
+          <div class="form-group">
+            <label class="field-label" for="login-phone">Mobile Number</label>
+            <input type="tel" id="login-phone" required inputmode="tel" autocomplete="tel" />
+            <span class="hint">Unique per account. Shared only after joining a Ride Group.</span>
+          </div>
+
+          <button type="button" id="btn-check-phone" class="btn btn-primary btn-lg btn-block">
+            Continue
+          </button>
         </div>
 
-        <div class="form-group">
-          <label class="field-label" for="login-phone">
-            <svg class="ico ico-sm"><use href="#ico-phone"/></svg>
-            <span>Mobile Number (Call / WhatsApp)</span>
-          </label>
-          <input
-            type="tel"
-            id="login-phone"
-            required
-            inputmode="tel"
-            autocomplete="tel"
-          />
-          <span class="hint">Shared only inside an accepted Ride Room.</span>
-        </div>
+        <!-- Step 2: 4-Digit Passcode (+ Name for new accounts) -->
+        <div id="login-step-pin" class="stack-md hidden">
+          <div class="row-between">
+            <span class="small muted" id="login-phone-display"></span>
+            <button type="button" id="btn-change-phone" class="link-btn small">Change</button>
+          </div>
 
-        <div class="form-group">
-          <label class="field-label" for="login-alias">Name / Alias</label>
-          <input type="text" id="login-alias" maxlength="24" autocomplete="off" />
-        </div>
+          <div class="form-group hidden" id="login-alias-group">
+            <label class="field-label" for="login-alias">Your Name / Alias</label>
+            <input type="text" id="login-alias" maxlength="24" autocomplete="off" />
+          </div>
 
-        <button type="submit" id="btn-snuc-login" class="btn btn-primary btn-lg btn-block">
-          Continue to RideSync
-        </button>
+          <div class="form-group">
+            <label class="field-label" for="login-pin" id="login-pin-label">4-Digit Passcode</label>
+            <input
+              type="password"
+              id="login-pin"
+              class="pin-input"
+              inputmode="numeric"
+              maxlength="4"
+              pattern="[0-9]{4}"
+              autocomplete="one-time-code"
+            />
+          </div>
+
+          <button type="submit" id="btn-snuc-login" class="btn btn-primary btn-lg btn-block">
+            Sign In
+          </button>
+
+          <button type="button" id="btn-open-forgot" class="link-btn small hidden">
+            Forgot passcode?
+          </button>
+        </div>
       </form>
 
-      <button type="button" id="btn-enter-demo" class="btn btn-secondary btn-block mt-12">
-        <svg class="ico ico-sm"><use href="#ico-users"/></svg>
-        <span>Try Demo Mode (2 Users · No Cloud Data)</span>
+      <button type="button" id="btn-enter-demo" class="btn btn-ghost btn-sm btn-block mt-12">
+        <span>Try Sandbox Mode (User A / B)</span>
       </button>
 
       <a id="btn-ms-login" href="/auth/microsoft/login" class="btn btn-ghost btn-sm btn-block mt-8 hidden">
@@ -163,6 +180,9 @@
         </div>
 
         <div class="topbar-actions">
+          <button type="button" id="btn-theme-toggle" class="icon-btn" title="Toggle Dark Mode" aria-label="Toggle Dark Mode">
+            <svg class="ico ico-sm" id="theme-ico-svg"><use href="#ico-moon"/></svg>
+          </button>
           <button type="button" id="btn-geo-badge" class="icon-pill hidden" title="Campus verified">
             <svg class="ico ico-sm"><use href="#ico-shield-check"/></svg>
             <span id="geo-badge-text">On campus</span>
@@ -180,12 +200,15 @@
 
     <div id="demo-banner" class="demo-banner hidden" role="status">
       <div class="demo-banner-info">
-        <span class="tag tag-accent">DEMO SANDBOX</span>
-        <span id="demo-active-label">Rider A</span>
+        <span class="sandbox-dot" aria-hidden="true"></span>
+        <span class="sandbox-label">Sandbox</span>
+        <span class="dot-sep">·</span>
+        <strong id="demo-active-label">User B</strong>
       </div>
       <div class="demo-banner-actions">
-        <button type="button" id="btn-demo-switch" class="btn btn-secondary btn-xs">Switch User</button>
-        <button type="button" id="btn-demo-exit" class="btn btn-ghost btn-xs">Exit</button>
+        <button type="button" id="btn-demo-switch" class="link-btn strong">Switch to User A</button>
+        <span class="dot-sep">·</span>
+        <button type="button" id="btn-demo-exit" class="link-btn">Exit</button>
       </div>
     </div>
 
@@ -222,10 +245,6 @@
               aria-label="Search destination"
             />
           </div>
-          <button type="button" id="filter-women-only" class="chip chip-women" aria-pressed="false">
-            <svg class="ico ico-sm"><use href="#ico-shield"/></svg>
-            <span>Women-Only</span>
-          </button>
         </div>
 
         <div id="pulse-banner" class="pulse-line hidden" aria-live="polite"></div>
@@ -374,14 +393,14 @@
         </div>
       </section>
 
-      <!-- ==================== TAB 4: RIDE ROOM ==================== -->
-      <section id="tab-room" class="tab-panel narrow-panel hidden" aria-label="Active ride room">
+      <!-- ==================== TAB 4: RIDE GROUP ==================== -->
+      <section id="tab-room" class="tab-panel narrow-panel hidden" aria-label="Active ride group">
         <div id="room-empty" class="empty-card card">
           <div class="empty-ico-wrap">
-            <svg class="ico ico-lg"><use href="#ico-lock"/></svg>
+            <svg class="ico ico-lg"><use href="#ico-users"/></svg>
           </div>
-          <h3>No active room</h3>
-          <p class="muted">Unlocked once a request, beacon ping, or merge is accepted.</p>
+          <h3>No active ride group</h3>
+          <p class="muted">Unlocked once both you and the host confirm in DM.</p>
           <div class="empty-actions">
             <button type="button" class="btn btn-primary btn-sm" data-jump-tab="browse">Browse</button>
             <button type="button" class="btn btn-secondary btn-sm" data-jump-tab="post">Post</button>
@@ -498,7 +517,7 @@
           <div class="card stack-sm">
             <button type="button" id="btn-complete-room" class="btn btn-primary btn-block">
               <svg class="ico"><use href="#ico-check"/></svg>
-              <span>Trip Started · Close Room</span>
+              <span>Trip Started · Close Group</span>
             </button>
             <div class="two-col">
               <button type="button" id="btn-leave-room" class="btn btn-ghost btn-sm">
@@ -533,8 +552,8 @@
         <span id="nav-radar-badge" class="nav-badge hidden">0</span>
       </button>
       <button type="button" class="nav-item" data-tab="room">
-        <svg class="ico ico-lg"><use href="#ico-chat"/></svg>
-        <span class="nav-label">Room</span>
+        <svg class="ico ico-lg"><use href="#ico-users"/></svg>
+        <span class="nav-label">Group</span>
         <span id="nav-room-dot" class="nav-dot hidden"></span>
       </button>
     </nav>
@@ -571,8 +590,76 @@
             </select>
           </div>
         </div>
-        <button type="submit" class="btn btn-primary btn-block">Send Request</button>
+        <button type="submit" class="btn btn-primary btn-block">Start DM with Host</button>
       </form>
+    </div>
+  </div>
+
+  <!-- Pre-Join 1-on-1 Negotiation DM Modal -->
+  <div id="modal-dm" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="dm-title">
+    <div class="modal-sheet card">
+      <div class="modal-head">
+        <div>
+          <h3 id="dm-title">Pre-Join DM</h3>
+          <span class="hint">Phone numbers stay hidden until both confirm.</span>
+        </div>
+        <button type="button" class="icon-close" data-close-modal="modal-dm" aria-label="Close">
+          <svg class="ico"><use href="#ico-x"/></svg>
+        </button>
+      </div>
+
+      <div id="dm-status-strip" class="dm-status-strip">
+        <span id="dm-confirm-status">Negotiating time &amp; fare…</span>
+      </div>
+
+      <div id="dm-messages" class="chat-messages" aria-live="polite"></div>
+
+      <div class="spot-strip mb-8">
+        <button type="button" class="chip chip-compact" data-dm-quick="What exact time are we leaving?">Exact time?</button>
+        <button type="button" class="chip chip-compact" data-dm-quick="How much will the split be?">Fare split?</button>
+        <button type="button" class="chip chip-compact" data-dm-quick="Works for me, confirming now!">Works for me</button>
+      </div>
+
+      <form id="dm-form" class="row-gap">
+        <input type="text" id="dm-input" placeholder="Message (no links or phone numbers)…" maxlength="280" autocomplete="off" />
+        <button type="submit" class="btn btn-primary btn-sm" aria-label="Send">
+          <svg class="ico ico-sm"><use href="#ico-send"/></svg>
+        </button>
+      </form>
+
+      <div class="two-col mt-12">
+        <button type="button" id="btn-dm-confirm" class="btn btn-primary btn-sm">Confirm &amp; Join</button>
+        <button type="button" id="btn-dm-decline" class="btn btn-danger-ghost btn-sm">Decline / Cancel</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Forgot Passcode Modal -->
+  <div id="modal-forgot" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-forgot-title">
+    <div class="modal-sheet card">
+      <div class="modal-head">
+        <h3 id="modal-forgot-title">Forgot Passcode</h3>
+        <button type="button" class="icon-close" data-close-modal="modal-forgot" aria-label="Close">
+          <svg class="ico"><use href="#ico-x"/></svg>
+        </button>
+      </div>
+      <p class="muted small">Choose how you want to recover access for <strong id="forgot-phone-label"></strong>:</p>
+      <div class="stack-md mt-12">
+        <div class="profile-section">
+          <label class="field-label" for="forgot-note">Request Admin Reset (keeps your account)</label>
+          <input type="text" id="forgot-note" maxlength="120" placeholder="Optional note for admin" />
+          <button type="button" id="btn-forgot-admin" class="btn btn-secondary btn-sm btn-block mt-4">
+            Send Request to Admin
+          </button>
+        </div>
+        <div class="profile-section">
+          <span class="field-label">Instant Self-Reset (wipes old account data)</span>
+          <span class="hint">Deletes your old active rides &amp; account so you can set a new 4-digit passcode immediately.</span>
+          <button type="button" id="btn-forgot-self" class="btn btn-danger btn-sm btn-block mt-4">
+            Reset My Account Data
+          </button>
+        </div>
+      </div>
     </div>
   </div>
 

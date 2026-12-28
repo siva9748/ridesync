@@ -20,9 +20,11 @@ import json
 import math
 import re
 import secrets
+import threading
 import time
 import unicodedata
 import urllib.parse
+from collections import defaultdict, deque
 from datetime import timedelta
 from typing import Any
 
@@ -46,6 +48,11 @@ _GUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 _ALIAS_ALLOWED_RE = re.compile(r"[^A-Za-z0-9 _.\-]")
 _SNUC_EMAIL_RE = re.compile(config.SNUC_EMAIL_REGEX, re.IGNORECASE)
 _INDIAN_MOBILE_RE = re.compile(config.INDIAN_MOBILE_REGEX)
+_PASSCODE_RE = re.compile(config.PASSCODE_REGEX)
+_PBKDF2_ITERS = 200_000
+
+_passcode_failures: dict[str, deque[float]] = defaultdict(deque)
+_passcode_lock = threading.Lock()
 
 _session_signer = URLSafeTimedSerializer(config.SESSION_SECRET, salt="ridesync-session-v1")
 _oauth_signer = URLSafeTimedSerializer(config.SESSION_SECRET, salt="ridesync-oauth-v1")
@@ -399,18 +406,119 @@ def normalize_indian_phone(phone: str) -> tuple[str, str]:
     return normalized, compute_subject_hmac(f"phone:{normalized}")
 
 
+def hash_passcode(pin: str) -> str:
+    """Validate a 4-digit numeric passcode and return a salted PBKDF2-SHA256 hash."""
+    cleaned = str(pin or "").strip()
+    if not _PASSCODE_RE.fullmatch(cleaned):
+        raise AuthError("Passcode must be exactly 4 digits (0-9).", status_code=400)
+    salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", cleaned.encode("utf-8"), salt, _PBKDF2_ITERS)
+    return f"pbkdf2_sha256${_PBKDF2_ITERS}${salt.hex()}${dk.hex()}"
+
+
+def verify_passcode(pin: str, stored_hash: str) -> bool:
+    """Constant-time verification of a 4-digit passcode against a stored PBKDF2 hash."""
+    cleaned = str(pin or "").strip()
+    if not cleaned or not stored_hash:
+        return False
+    try:
+        algo, iters_s, salt_hex, dk_hex = stored_hash.split("$", 3)
+        if algo != "pbkdf2_sha256":
+            return False
+        dk = hashlib.pbkdf2_hmac("sha256", cleaned.encode("utf-8"), bytes.fromhex(salt_hex), int(iters_s))
+        return hmac.compare_digest(dk.hex(), dk_hex)
+    except Exception:
+        return False
+
+
+def _check_passcode_lockout(phone_hmac: str) -> None:
+    window_s = config.PASSCODE_LOCKOUT_MINUTES * 60.0
+    now = time.monotonic()
+    with _passcode_lock:
+        bucket = _passcode_failures[phone_hmac]
+        while bucket and (now - bucket[0]) >= window_s:
+            bucket.popleft()
+        if len(bucket) >= config.PASSCODE_MAX_ATTEMPTS:
+            raise AuthError(
+                f"Too many wrong passcodes. Try again in {config.PASSCODE_LOCKOUT_MINUTES} minutes or reset your passcode.",
+                status_code=429,
+            )
+
+
+def _record_passcode_failure(phone_hmac: str) -> None:
+    with _passcode_lock:
+        _passcode_failures[phone_hmac].append(time.monotonic())
+
+
+def _clear_passcode_failures(phone_hmac: str) -> None:
+    with _passcode_lock:
+        _passcode_failures.pop(phone_hmac, None)
+
+
+def reset_passcode_rate_limits() -> None:
+    """Helper for automated tests."""
+    with _passcode_lock:
+        _passcode_failures.clear()
+
+
+def check_phone_status(db: Database, phone: str) -> dict:
+    """Check whether a mobile number is already registered and whether it needs a passcode."""
+    _, phone_hmac = normalize_indian_phone(phone)
+    with db.connection() as conn:
+        row = conn.execute(
+            "SELECT id, passcode_hash FROM anon_users WHERE phone_hmac = ?", (phone_hmac,)
+        ).fetchone()
+    if not row:
+        return {"exists": False, "needs_passcode_setup": True}
+    return {"exists": True, "needs_passcode_setup": not bool(row["passcode_hash"])}
+
+
+def request_passcode_reset(db: Database, phone: str, note: str = "") -> dict:
+    """Record a passcode reset request for the Admin Panel queue."""
+    normalized_phone, phone_hmac = normalize_indian_phone(phone)
+    clean_note = str(note or "").strip()[:140]
+    now_iso = iso_now()
+    with db.connection() as conn:
+        user = conn.execute("SELECT id FROM anon_users WHERE phone_hmac = ?", (phone_hmac,)).fetchone()
+        existing = conn.execute(
+            "SELECT id FROM passcode_reset_requests WHERE phone_hmac = ? AND status = 'PENDING'",
+            (phone_hmac,),
+        ).fetchone()
+        if existing:
+            return {"ok": True, "request_id": existing["id"], "already_pending": True}
+        req_id = generate_id("rst")
+        conn.execute(
+            """
+            INSERT INTO passcode_reset_requests (id, user_id, phone_number, phone_hmac, note, status, created_at)
+            VALUES (?, ?, ?, ?, ?, 'PENDING', ?)
+            """,
+            (req_id, user["id"] if user else None, normalized_phone, phone_hmac, clean_note, now_iso),
+        )
+    return {"ok": True, "request_id": req_id, "already_pending": False}
+
+
+def self_reset_account_by_phone(db: Database, phone: str) -> list[str]:
+    """Wipe a forgotten account's data so the user can re-register with a fresh 4-digit passcode."""
+    _, phone_hmac = normalize_indian_phone(phone)
+    _clear_passcode_failures(phone_hmac)
+    with db.connection() as conn:
+        row = conn.execute("SELECT id FROM anon_users WHERE phone_hmac = ?", (phone_hmac,)).fetchone()
+    if not row:
+        return []
+    return db.delete_user_account(row["id"])
+
+
 def resolve_snuc_regex_login(
     db: Database,
     email: str | None,
     phone: str,
     custom_alias: str | None = None,
+    passcode: str | None = None,
 ) -> dict:
-    """Sign in or register using phone number + optional SNUC email regex (no OTP).
+    """Sign in or register using unique phone number + 4-digit passcode (+ optional SNUC email).
 
-    When `config.REQUIRE_SNUC_EMAIL` is True (or when an email is supplied), validates
-    the SNUC email format and derives `subject_hmac` from it (enforcing email+phone match
-    on returning accounts). When `REQUIRE_SNUC_EMAIL` is False and email is omitted,
-    derives `subject_hmac` directly from the normalized phone hash.
+    Enforces unique `phone_hmac` across accounts, salted PBKDF2-SHA256 4-digit passcode
+    verification with brute-force lockout, and email+phone consistency when email is given.
     """
     normalized_phone, phone_hmac = normalize_indian_phone(phone)
     raw_email = (email or "").strip()
@@ -427,11 +535,24 @@ def resolve_snuc_regex_login(
     except AuthError:
         clean_alias = None
 
+    raw_pin = str(passcode).strip() if passcode is not None else ""
     now_iso = iso_now()
+
     with db.connection() as conn:
-        existing = conn.execute(
+        by_subject = conn.execute(
             "SELECT * FROM anon_users WHERE subject_hmac = ?", (subject_hmac,)
         ).fetchone()
+        by_phone = conn.execute(
+            "SELECT * FROM anon_users WHERE phone_hmac = ?", (phone_hmac,)
+        ).fetchone()
+
+        if by_subject and by_phone and by_subject["id"] != by_phone["id"]:
+            raise AuthError(
+                "This mobile number is already registered to another account.",
+                status_code=409,
+            )
+
+        existing = by_subject or by_phone
         if existing:
             stored_phone_hmac = existing["phone_hmac"]
             if stored_phone_hmac and not hmac.compare_digest(stored_phone_hmac, phone_hmac):
@@ -439,26 +560,42 @@ def resolve_snuc_regex_login(
                     "This SNUC email is already registered with a different phone number.",
                     status_code=403,
                 )
+
+            stored_pin_hash = existing["passcode_hash"]
+            new_pin_hash = stored_pin_hash
+            if stored_pin_hash:
+                _check_passcode_lockout(phone_hmac)
+                if not raw_pin:
+                    raise AuthError("Enter your 4-digit passcode.", status_code=401)
+                if not verify_passcode(raw_pin, stored_pin_hash):
+                    _record_passcode_failure(phone_hmac)
+                    raise AuthError("Incorrect 4-digit passcode.", status_code=401)
+                _clear_passcode_failures(phone_hmac)
+            elif raw_pin:
+                new_pin_hash = hash_passcode(raw_pin)
+
             new_alias = clean_alias or existing["alias"]
             conn.execute(
                 """
                 UPDATE anon_users
-                SET phone_number = ?, phone_hmac = ?, alias = ?, last_seen_at = ?
+                SET phone_number = ?, phone_hmac = ?, passcode_hash = ?, alias = ?, last_seen_at = ?
                 WHERE id = ?
                 """,
-                (normalized_phone, phone_hmac, new_alias, now_iso, existing["id"]),
+                (normalized_phone, phone_hmac, new_pin_hash, new_alias, now_iso, existing["id"]),
             )
             row = conn.execute("SELECT * FROM anon_users WHERE id = ?", (existing["id"],)).fetchone()
             return dict(row)
 
+        # New account registration
+        new_pin_hash = hash_passcode(raw_pin) if raw_pin else None
         user_id = generate_id("u")
         conn.execute(
             """
             INSERT INTO anon_users (
-                id, subject_hmac, campus, alias, phone_number, phone_hmac,
+                id, subject_hmac, campus, alias, phone_number, phone_hmac, passcode_hash,
                 current_status, last_active_tab, last_seen_at, created_at
             )
-            VALUES (?, ?, 'SNUC', ?, ?, ?, 'IDLE', 'browse', ?, ?)
+            VALUES (?, ?, 'SNUC', ?, ?, ?, ?, 'IDLE', 'browse', ?, ?)
             """,
             (
                 user_id,
@@ -466,6 +603,7 @@ def resolve_snuc_regex_login(
                 clean_alias or generate_default_alias(),
                 normalized_phone,
                 phone_hmac,
+                new_pin_hash,
                 now_iso,
                 now_iso,
             ),
@@ -475,9 +613,15 @@ def resolve_snuc_regex_login(
 
 
 def update_phone(db: Database, user_id: str, phone: str) -> dict:
-    """Validate & update a signed-in user's phone number."""
+    """Validate & update a signed-in user's unique phone number."""
     normalized_phone, phone_hmac = normalize_indian_phone(phone)
     with db.connection() as conn:
+        conflict = conn.execute(
+            "SELECT id FROM anon_users WHERE phone_hmac = ? AND id != ?",
+            (phone_hmac, user_id),
+        ).fetchone()
+        if conflict:
+            raise AuthError("This mobile number is already registered to another account.", status_code=409)
         conn.execute(
             "UPDATE anon_users SET phone_number = ?, phone_hmac = ?, last_seen_at = ? WHERE id = ?",
             (normalized_phone, phone_hmac, iso_now(), user_id),

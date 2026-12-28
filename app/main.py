@@ -123,9 +123,12 @@ def create_app(
         Route("/r/{ride_id}", ride_routes.share_ride_redirect, methods=["GET"]),
         Route("/manifest.webmanifest", serve_manifest, methods=["GET"]),
         Route("/sw.js", serve_sw, methods=["GET"]),
-        # Auth, Geofence & Cloud State
+        # Auth, Passcode, Geofence & Cloud State
         Route("/api/auth/config", auth_routes.auth_config, methods=["GET"]),
+        Route("/api/auth/check-phone", auth_routes.check_phone, methods=["POST"]),
         Route("/api/auth/login", auth_routes.snuc_login, methods=["POST"]),
+        Route("/api/auth/forgot-request", auth_routes.forgot_passcode_request, methods=["POST"]),
+        Route("/api/auth/forgot-reset", auth_routes.forgot_passcode_self_reset, methods=["POST"]),
         Route("/auth/microsoft/login", auth_routes.microsoft_login, methods=["GET"]),
         Route("/auth/microsoft/callback", auth_routes.microsoft_callback, methods=["GET"]),
         Route("/api/auth/dev-login", auth_routes.dev_login, methods=["POST"]),
@@ -148,6 +151,9 @@ def create_app(
         Route("/api/rides/{ride_id}/heartbeat", ride_routes.heartbeat_ride, methods=["POST"]),
         Route("/api/rides/{ride_id}", ride_routes.delete_ride, methods=["DELETE"]),
         Route("/api/rides/{ride_id}/request", ride_routes.create_join_request, methods=["POST"]),
+        Route("/api/requests/{req_id}/dm", ride_routes.get_request_dm, methods=["GET"]),
+        Route("/api/requests/{req_id}/dm", ride_routes.post_request_dm, methods=["POST"]),
+        Route("/api/requests/{req_id}/confirm", ride_routes.confirm_join_request, methods=["POST"]),
         Route("/api/requests/{req_id}/respond", ride_routes.respond_join_request, methods=["POST"]),
         Route("/api/requests/{req_id}", ride_routes.cancel_join_request, methods=["DELETE"]),
         Route("/api/rides/{ride_id}/waitlist", ride_routes.join_waitlist, methods=["POST"]),

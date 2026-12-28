@@ -17,7 +17,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.routing import Route
 
-from . import config
+from . import auth, config
 from .database import Database, iso_now, parse_iso, utcnow
 from .spots import PREFERRED_APP_LABELS, format_spot_names
 
@@ -70,6 +70,17 @@ async def admin_overview(request: Request) -> JSONResponse:
             FROM ride_rooms rr
             ORDER BY rr.created_at DESC
             LIMIT 60
+            """
+        ).fetchall()
+
+        reset_rows = conn.execute(
+            """
+            SELECT pr.*, u.alias AS user_alias
+            FROM passcode_reset_requests pr
+            LEFT JOIN anon_users u ON u.id = pr.user_id
+            WHERE pr.status = 'PENDING'
+            ORDER BY pr.created_at DESC
+            LIMIT 50
             """
         ).fetchall()
 
@@ -154,6 +165,7 @@ async def admin_overview(request: Request) -> JSONResponse:
                 "require_snuc_email": config.REQUIRE_SNUC_EMAIL,
             },
             "announcement": db.get_setting("announcement", ""),
+            "reset_requests": [dict(r) for r in reset_rows],
             "rides": rides,
             "rooms": rooms,
             "users": users,
@@ -211,6 +223,59 @@ async def admin_delete_user(request: Request) -> JSONResponse:
     return JSONResponse({"ok": True})
 
 
+async def admin_reset_temp_pin(request: Request) -> JSONResponse:
+    import secrets
+    reset_id = request.path_params["reset_id"]
+    db = _get_db(request)
+    temp_pin = f"{secrets.randbelow(10000):04d}"
+    pin_hash = auth.hash_passcode(temp_pin)
+    now_iso = iso_now()
+    with db.connection() as conn:
+        req = conn.execute("SELECT * FROM passcode_reset_requests WHERE id = ?", (reset_id,)).fetchone()
+        if not req:
+            return JSONResponse({"error": "Reset request not found"}, status_code=404)
+        conn.execute(
+            "UPDATE anon_users SET passcode_hash = ? WHERE phone_hmac = ?",
+            (pin_hash, req["phone_hmac"]),
+        )
+        conn.execute(
+            "UPDATE passcode_reset_requests SET status = 'RESOLVED', resolved_at = ? WHERE id = ?",
+            (now_iso, reset_id),
+        )
+    auth._clear_passcode_failures(req["phone_hmac"])
+    return JSONResponse({"ok": True, "temp_pin": temp_pin, "phone_number": req["phone_number"]})
+
+
+async def admin_reset_clear_pin(request: Request) -> JSONResponse:
+    reset_id = request.path_params["reset_id"]
+    db = _get_db(request)
+    now_iso = iso_now()
+    with db.connection() as conn:
+        req = conn.execute("SELECT * FROM passcode_reset_requests WHERE id = ?", (reset_id,)).fetchone()
+        if not req:
+            return JSONResponse({"error": "Reset request not found"}, status_code=404)
+        conn.execute(
+            "UPDATE anon_users SET passcode_hash = NULL WHERE phone_hmac = ?",
+            (req["phone_hmac"],),
+        )
+        conn.execute(
+            "UPDATE passcode_reset_requests SET status = 'RESOLVED', resolved_at = ? WHERE id = ?",
+            (now_iso, reset_id),
+        )
+    auth._clear_passcode_failures(req["phone_hmac"])
+    return JSONResponse({"ok": True})
+
+
+async def admin_reset_dismiss(request: Request) -> JSONResponse:
+    reset_id = request.path_params["reset_id"]
+    with _get_db(request).connection() as conn:
+        conn.execute(
+            "UPDATE passcode_reset_requests SET status = 'DISMISSED', resolved_at = ? WHERE id = ?",
+            (iso_now(), reset_id),
+        )
+    return JSONResponse({"ok": True})
+
+
 async def admin_purge(request: Request) -> JSONResponse:
     result = _get_db(request).purge_expired()
     return JSONResponse({"ok": True, "purged": result})
@@ -250,6 +315,9 @@ def create_admin_app(db_path: Path | str | None = None) -> Starlette:
         Route("/admin/api/users/{user_id}/cooldown", admin_cooldown_user, methods=["POST"]),
         Route("/admin/api/users/{user_id}/clear-cooldown", admin_clear_cooldown, methods=["POST"]),
         Route("/admin/api/users/{user_id}", admin_delete_user, methods=["DELETE"]),
+        Route("/admin/api/resets/{reset_id}/temp-pin", admin_reset_temp_pin, methods=["POST"]),
+        Route("/admin/api/resets/{reset_id}/clear-pin", admin_reset_clear_pin, methods=["POST"]),
+        Route("/admin/api/resets/{reset_id}/dismiss", admin_reset_dismiss, methods=["POST"]),
         Route("/admin/api/purge", admin_purge, methods=["POST"]),
         Route("/admin/api/backup", admin_backup, methods=["GET"]),
     ]
@@ -324,6 +392,11 @@ ADMIN_HTML = """<!DOCTYPE html>
   </div>
 
   <div class="card">
+    <h2>Passcode Reset Requests</h2>
+    <div class="scroll"><table><thead><tr><th>Phone</th><th>Alias</th><th>Note</th><th>Actions</th></tr></thead><tbody id="resets-tb"></tbody></table></div>
+  </div>
+
+  <div class="card">
     <h2>Rides</h2>
     <div class="scroll"><table><thead><tr><th>Destination</th><th>Vehicle</th><th>Seats</th><th>Creator</th><th>Status</th><th>Action</th></tr></thead><tbody id="rides-tb"></tbody></table></div>
   </div>
@@ -354,6 +427,17 @@ async function loadAll() {
     ['Users', s.total_users], ['Active Rides', s.active_rides], ['Open Rooms', s.open_rooms],
     ['Completed Trips', s.completed_trips], ['Cooldowns', s.active_cooldowns]
   ].map(([k,v]) => `<div class="card" style="margin:0"><div class="kpi-val">${v}</div><div class="kpi-lbl">${k}</div></div>`).join('');
+
+  document.getElementById('resets-tb').innerHTML = (d.reset_requests || []).map(rr => `<tr>
+    <td><strong>${esc(rr.phone_number)}</strong></td>
+    <td>${esc(rr.user_alias || '—')}</td>
+    <td class="muted">${esc(rr.note || '—')}</td>
+    <td class="row">
+      <button class="sm primary" onclick="genPin('${esc(rr.id)}')">Gen Temp PIN</button>
+      <button class="sm" onclick="clearPin('${esc(rr.id)}')">Allow New PIN</button>
+      <button class="sm danger" onclick="dismissReset('${esc(rr.id)}')">Dismiss</button>
+    </td>
+  </tr>`).join('') || '<tr><td colspan="4" class="muted">No pending passcode reset requests.</td></tr>';
 
   document.getElementById('rides-tb').innerHTML = d.rides.map(r => `<tr>
     <td><strong>${esc(r.destination)}</strong> ${r.women_only ? '<span class="pill pill-pink">Women-Only</span>' : ''}<div class="muted">${esc(r.note)}</div></td>
@@ -399,6 +483,9 @@ async function closeRoom(id) { if(confirm('Force close this room?')) { await api
 async function addCd(id) { await api('/admin/api/users/'+id+'/cooldown', {method:'POST'}); loadAll(); }
 async function clearCd(id) { await api('/admin/api/users/'+id+'/clear-cooldown', {method:'POST'}); loadAll(); }
 async function delUser(id) { if(confirm('Permanently delete this user and their rides?')) { await api('/admin/api/users/'+id, {method:'DELETE'}); loadAll(); } }
+async function genPin(id) { const r = await api('/admin/api/resets/'+id+'/temp-pin', {method:'POST'}); if(r.temp_pin) alert('Temporary 4-digit PIN for ' + r.phone_number + ': ' + r.temp_pin); loadAll(); }
+async function clearPin(id) { await api('/admin/api/resets/'+id+'/clear-pin', {method:'POST'}); alert('Passcode cleared — user can now set a new 4-digit PIN on next login.'); loadAll(); }
+async function dismissReset(id) { await api('/admin/api/resets/'+id+'/dismiss', {method:'POST'}); loadAll(); }
 loadAll();
 </script>
 </body>

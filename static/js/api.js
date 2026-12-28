@@ -61,13 +61,24 @@ async function request(path, options = {}) {
 }
 
 export const api = {
-  // 1. Auth, Geofence & Cloud State
+  // 1. Auth, Passcode, Geofence & Cloud State
   getAuthConfig: () => request('/api/auth/config'),
-  snucLogin: (email, phone, alias) =>
+  checkPhone: (phone) =>
+    request('/api/auth/check-phone', { method: 'POST', body: { phone } }),
+  snucLogin: (email, phone, alias, passcode) =>
     request('/api/auth/login', {
       method: 'POST',
-      body: alias ? { email, phone, alias } : { email, phone },
+      body: {
+        ...(email ? { email } : {}),
+        phone,
+        ...(alias ? { alias } : {}),
+        ...(passcode ? { passcode } : {}),
+      },
     }),
+  forgotRequest: (phone, note = '') =>
+    request('/api/auth/forgot-request', { method: 'POST', body: { phone, note } }),
+  forgotSelfReset: (phone) =>
+    request('/api/auth/forgot-reset', { method: 'POST', body: { phone } }),
   devLogin: (email, alias) =>
     request('/api/auth/dev-login', {
       method: 'POST',
@@ -106,9 +117,15 @@ export const api = {
   heartbeatRide: (rideId) => request(`/api/rides/${encodeURIComponent(rideId)}/heartbeat`, { method: 'POST' }),
   deleteRide: (rideId) => request(`/api/rides/${encodeURIComponent(rideId)}`, { method: 'DELETE' }),
 
-  // 4. Requests, Beacon Pings, Group Merge & Waitlist
+  // 4. Requests, Pre-Join DM, Mutual Confirm & Waitlist
   requestRide: (rideId, payload = {}) =>
     request(`/api/rides/${encodeURIComponent(rideId)}/request`, { method: 'POST', body: payload }),
+  getRequestDm: (reqId) =>
+    request(`/api/requests/${encodeURIComponent(reqId)}/dm`),
+  postRequestDm: (reqId, body) =>
+    request(`/api/requests/${encodeURIComponent(reqId)}/dm`, { method: 'POST', body: { body } }),
+  confirmRequest: (reqId) =>
+    request(`/api/requests/${encodeURIComponent(reqId)}/confirm`, { method: 'POST' }),
   respondRequest: (reqId, action) =>
     request(`/api/requests/${encodeURIComponent(reqId)}/respond`, { method: 'POST', body: { action } }),
   cancelRequest: (reqId) =>

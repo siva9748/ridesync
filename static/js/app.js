@@ -9,12 +9,14 @@ import { demoApi, getDemoUser, initDemoSandbox, switchDemoUser } from './demo.js
 import { buildSafetySummary, buildWhatsAppBridge } from './helpers.js';
 
 const STORAGE_KEYS = {
-  CATALOG: 'ridesync_catalog_v9',
-  ROOM: 'ridesync_active_room_v9',
+  CATALOG: 'ridesync_catalog_v12',
+  ROOM: 'ridesync_active_room_v12',
+  THEME: 'ridesync_theme',
 };
 
 const SNUC_EMAIL_RE = /^[a-zA-Z][a-zA-Z.]*[0-9]{8}@snuchennai\.edu\.in$/i;
 const INDIAN_MOBILE_RE = /^[6-9][0-9]{9}$/;
+const PASSCODE_RE = /^[0-9]{4}$/;
 
 const RADAR_POLL_MS = 18000;
 
@@ -24,11 +26,21 @@ const state = {
   user: null,
   catalog: null,
   activeTab: 'browse',
+  loginState: {
+    step: 'phone',
+    phone: '',
+    exists: false,
+    needsPasscodeSetup: true,
+  },
+  activeDm: {
+    reqId: null,
+    data: null,
+    pollTimer: null,
+  },
   browseFilters: {
     spot_code: '',
     ride_id: '',
     search: '',
-    women_only: false,
   },
   publicRides: [],
   pulse: null,
@@ -186,8 +198,25 @@ function maybeNotifyNewRadarSignal(newCount) {
   state.lastSignalCount = newCount;
 }
 
+function applyTheme(theme) {
+  const isDark = theme === 'dark';
+  document.documentElement.dataset.theme = isDark ? 'dark' : 'light';
+  try { localStorage.setItem(STORAGE_KEYS.THEME, isDark ? 'dark' : 'light'); } catch { /* ignore */ }
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute('content', isDark ? '#111211' : '#f5f5f2');
+  const ico = $('#theme-ico-svg');
+  if (ico) ico.innerHTML = `<use href="#ico-${isDark ? 'sun' : 'moon'}"/>`;
+}
+
+function initTheme() {
+  let saved = 'light';
+  try { saved = localStorage.getItem(STORAGE_KEYS.THEME) || 'light'; } catch { /* ignore */ }
+  applyTheme(saved);
+}
+
 /* ======================== BOOTSTRAP & GATES ======================== */
 async function bootstrap() {
+  initTheme();
   initServiceWorkerAndNetwork();
   bindGlobalEvents();
   updateNotifButton();
@@ -241,9 +270,19 @@ async function bootstrap() {
   }
 }
 
+function resetLoginFormToPhone() {
+  state.loginState = { step: 'phone', phone: '', exists: false, needsPasscodeSetup: true };
+  $('#login-step-phone').classList.remove('hidden');
+  $('#login-step-pin').classList.add('hidden');
+  $('#auth-error-banner').classList.add('hidden');
+  $('#login-pin').value = '';
+  $('#login-pin').required = false;
+}
+
 function showAuthGate(cfg) {
   state.demoMode = false;
   stopRadarPolling();
+  closeDmModal();
   disconnectRoomSocket();
   state.user = null;
   $('#app-shell').classList.add('hidden');
@@ -256,7 +295,9 @@ function showAuthGate(cfg) {
   $('#login-email').required = requireEmail;
   $('#login-copy').textContent = requireEmail
     ? 'Share rides leaving SSN Main Gate. Sign in with your official SNUC college mail and mobile number.'
-    : 'Share rides leaving SSN Main Gate. Enter your mobile number to connect with matched co-riders.';
+    : 'Share rides leaving SSN Main Gate. Enter your mobile number to continue.';
+
+  resetLoginFormToPhone();
 
   const msBtn = $('#btn-ms-login');
   if (msBtn) msBtn.classList.toggle('hidden', !cfg?.microsoft_auth_configured);
@@ -274,14 +315,19 @@ function renderAnnouncementBanner() {
   }
 }
 
+function updateDemoBanner(user) {
+  $('#demo-active-label').textContent = user.alias;
+  const other = user.id === 'demo_user_a' ? 'User B' : 'User A';
+  $('#btn-demo-switch').textContent = `Switch to ${other}`;
+}
+
 async function enterDemoMode() {
   state.demoMode = true;
   const demoUser = initDemoSandbox();
   $('#demo-banner').classList.remove('hidden');
-  $('#demo-active-label').textContent = demoUser.alias;
+  updateDemoBanner(demoUser);
   await enterApp(demoUser);
   switchTab('browse', { syncCloud: false });
-  showToast('Demo Sandbox active — zero cloud data affected');
 }
 
 function showGeoGate() {
@@ -492,7 +538,6 @@ async function loadPublicRides() {
     const data = await svc().getPublicRides({
       spot_code: state.browseFilters.spot_code,
       ride_id: state.browseFilters.ride_id,
-      women_only: state.browseFilters.women_only,
     });
     state.publicRides = data.rides || [];
     renderPublicRides();
@@ -563,8 +608,8 @@ function renderPublicRides() {
                 <span class="meta-item">${icon('pin')} ${escapeHtml(r.pickup_label)}</span>
               </div>
             </div>
-            <div class="ride-price">
-              <strong>${full ? 'Full' : `${r.seats_open} open`}</strong>
+            <div class="ride-price ${full ? 'seat-full' : r.seats_open === 1 ? 'seat-low' : ''}">
+              <strong>${full ? 'Full' : r.seats_open === 1 ? '1 left' : `${r.seats_open} open`}</strong>
               <span>of ${r.total_seats}</span>
             </div>
           </div>
@@ -712,11 +757,12 @@ function renderRadar() {
         <div class="ride-top">
           <div>
             <div class="ride-title">${escapeHtml(req.requester_alias)} <span class="campus-tag">${escapeHtml(req.requester_campus)}</span></div>
-            <div class="ride-meta">Party of ${req.requester_party_size} · ${escapeHtml(req.requester_luggage)}</div>
+            <div class="ride-meta">Party of ${req.requester_party_size}${req.dm_count ? ` · ${req.dm_count} msg${req.dm_count === 1 ? '' : 's'}` : ''}</div>
           </div>
+          ${req.requester_confirmed ? '<span class="tag tag-ok">Ready to join</span>' : '<span class="tag">In DM</span>'}
         </div>
         <div class="ride-actions">
-          <button type="button" class="btn btn-primary btn-sm" data-action="respond-req" data-req-id="${escapeHtml(req.id)}" data-decision="ACCEPT">Accept</button>
+          <button type="button" class="btn btn-primary btn-sm" data-action="open-dm" data-req-id="${escapeHtml(req.id)}">Open DM</button>
           <button type="button" class="btn btn-danger-ghost btn-sm" data-action="respond-req" data-req-id="${escapeHtml(req.id)}" data-decision="DECLINE">Decline</button>
         </div>
       </div>`
@@ -752,12 +798,18 @@ function renderRadar() {
   $('#radar-outgoing').innerHTML = (outgoing_requests || [])
     .map(
       (req) => `
-      <div class="card row-between">
-        <div>
-          <div class="ride-title">${escapeHtml(req.target_ride?.spot_short || 'Ride')}</div>
-          <div class="ride-meta">${escapeHtml(formatTime(req.target_ride?.window_start))} · Pending</div>
+      <div class="card ride-card">
+        <div class="ride-top">
+          <div>
+            <div class="ride-title">${escapeHtml(req.target_ride?.spot_short || 'Ride')}</div>
+            <div class="ride-meta">Host: ${escapeHtml(req.host_alias || 'Host')} · ${escapeHtml(formatTime(req.target_ride?.window_start))}${req.dm_count ? ` · ${req.dm_count} msg${req.dm_count === 1 ? '' : 's'}` : ''}</div>
+          </div>
+          ${req.host_confirmed ? '<span class="tag tag-ok">Host confirmed</span>' : '<span class="tag">In DM</span>'}
         </div>
-        <button type="button" class="btn btn-danger-ghost btn-sm" data-action="cancel-req" data-req-id="${escapeHtml(req.id)}">Cancel</button>
+        <div class="ride-actions">
+          <button type="button" class="btn btn-primary btn-sm" data-action="open-dm" data-req-id="${escapeHtml(req.id)}">Open DM</button>
+          <button type="button" class="btn btn-danger-ghost btn-sm" data-action="cancel-req" data-req-id="${escapeHtml(req.id)}">Cancel</button>
+        </div>
       </div>`
     )
     .join('');
@@ -800,7 +852,7 @@ function syncRoomSocket() {
   if (state.demoMode) {
     disconnectRoomSocket();
     const pill = $('#ws-status-pill');
-    if (pill) { pill.className = 'ws-pill live'; pill.textContent = '● Demo Live'; }
+    if (pill) { pill.className = 'ws-pill live'; pill.textContent = '● Live'; }
     return;
   }
   if (!state.room || state.offline) { disconnectRoomSocket(); return; }
@@ -1000,9 +1052,94 @@ function renderSafetyBox() {
   $('#btn-wa-safety').href = `https://wa.me/?text=${encodeURIComponent(summary)}`;
 }
 
-/* ======================== MODALS ======================== */
+/* ======================== MODALS & PRE-JOIN DM ======================== */
 function openModal(id) { $(`#${id}`).classList.remove('hidden'); }
-function closeModal(id) { $(`#${id}`).classList.add('hidden'); }
+function closeModal(id) {
+  $(`#${id}`).classList.add('hidden');
+  if (id === 'modal-dm') stopDmPolling();
+}
+
+function stopDmPolling() {
+  if (state.activeDm.pollTimer) {
+    clearInterval(state.activeDm.pollTimer);
+    state.activeDm.pollTimer = null;
+  }
+}
+
+function closeDmModal() {
+  stopDmPolling();
+  state.activeDm.reqId = null;
+  state.activeDm.data = null;
+  const el = $('#modal-dm');
+  if (el) el.classList.add('hidden');
+}
+
+async function openDmModal(reqId) {
+  state.activeDm.reqId = reqId;
+  openModal('modal-dm');
+  await refreshDm();
+  stopDmPolling();
+  state.activeDm.pollTimer = window.setInterval(() => {
+    if (state.activeDm.reqId && !$('#modal-dm').classList.contains('hidden')) {
+      refreshDm({ silent: true });
+    }
+  }, 3000);
+}
+
+async function refreshDm({ silent = false } = {}) {
+  const reqId = state.activeDm.reqId;
+  if (!reqId) return;
+  try {
+    const data = await svc().getRequestDm(reqId);
+    state.activeDm.data = data;
+    renderDm(data);
+    if (data.request?.status === 'ACCEPTED' && data.room_id) {
+      closeDmModal();
+      showToast('Both confirmed! Welcome to your Ride Group.');
+      await Promise.all([loadActiveRoom(), loadMyRadar({ silent: true }), loadPublicRides()]);
+      switchTab('room');
+    } else if (data.request?.status && data.request.status !== 'PENDING') {
+      stopDmPolling();
+    }
+  } catch (err) {
+    if (!silent) showToast(err.message, 'error');
+  }
+}
+
+function renderDm(data) {
+  const req = data.request || {};
+  const otherAlias = data.my_role === 'HOST' ? req.requester_alias : req.host_alias;
+  $('#dm-title').textContent = `DM with ${otherAlias || 'Rider'} · ${req.target_ride?.spot_short || ''}`;
+
+  const myLabel = data.my_confirmed ? 'You: Confirmed ✓' : 'You: Not confirmed';
+  const otherLabel = data.other_confirmed ? `${otherAlias}: Confirmed ✓` : `${otherAlias}: Waiting…`;
+  $('#dm-confirm-status').textContent = `${myLabel}  ·  ${otherLabel}`;
+
+  const confirmBtn = $('#btn-dm-confirm');
+  confirmBtn.disabled = Boolean(data.my_confirmed || req.status !== 'PENDING');
+  confirmBtn.textContent = data.my_confirmed ? 'Confirmed ✓ (Waiting…)' : 'Confirm & Join';
+
+  const box = $('#dm-messages');
+  const msgs = data.messages || [];
+  if (!msgs.length) {
+    box.innerHTML = `<div class="chat-msg system">Agree on pickup time &amp; fare split here. Both must tap Confirm &amp; Join.</div>`;
+  } else {
+    const myId = state.user?.id;
+    box.innerHTML = msgs
+      .map((m) => {
+        if (m.is_system) return `<div class="chat-msg system">${escapeHtml(m.body)}</div>`;
+        const isMine = myId && m.sender_id === myId;
+        return `
+          <div class="chat-msg ${isMine ? 'mine' : ''}">
+            ${!isMine ? `<div class="chat-sender">${escapeHtml(m.sender_alias || 'Rider')}</div>` : ''}
+            <div>${escapeHtml(m.body)}</div>
+            <div class="chat-time">${escapeHtml(formatTime(m.created_at))}</div>
+          </div>`;
+      })
+      .join('');
+    box.scrollTop = box.scrollHeight;
+  }
+}
 
 function openRequestModal(rideId, reqType = 'JOIN') {
   const ride = state.publicRides.find((r) => r.id === rideId);
@@ -1037,16 +1174,20 @@ function openFlagModal() {
 
 /* ======================== EVENTS ======================== */
 function bindGlobalEvents() {
-  // Primary Phone (+ Optional SNUC Email) Login
-  $('#snuc-login-form').addEventListener('submit', async (e) => {
-    e.preventDefault();
+  // Theme toggle (Warm Stone Light <-> Matte Charcoal Dark)
+  $('#btn-theme-toggle').addEventListener('click', () => {
+    const isDark = document.documentElement.dataset.theme === 'dark';
+    applyTheme(isDark ? 'light' : 'dark');
+  });
+
+  // Smart Step 1: Check Mobile Number -> New vs Returning
+  $('#btn-check-phone').addEventListener('click', async () => {
     const errBox = $('#auth-error-banner');
     errBox.classList.add('hidden');
 
     const requireEmail = Boolean(state.authConfig?.require_snuc_email);
     const email = $('#login-email').value.trim();
     const rawPhone = $('#login-phone').value.trim();
-    const alias = $('#login-alias').value.trim();
 
     if ((requireEmail || email) && !SNUC_EMAIL_RE.test(email)) {
       errBox.textContent = 'Please enter your official SNUC college mail.';
@@ -1060,10 +1201,62 @@ function bindGlobalEvents() {
       return;
     }
 
+    const btn = $('#btn-check-phone');
+    btn.disabled = true;
+    try {
+      const info = await api.checkPhone(rawPhone);
+      state.loginState = {
+        step: 'pin',
+        phone: rawPhone,
+        exists: Boolean(info.exists),
+        needsPasscodeSetup: Boolean(info.needs_passcode_setup),
+      };
+      $('#login-phone-display').textContent = `+91 ${digits}`;
+      $('#login-step-phone').classList.add('hidden');
+      $('#login-step-pin').classList.remove('hidden');
+      $('#login-alias-group').classList.toggle('hidden', !info.needs_passcode_setup);
+      $('#login-pin-label').textContent = info.needs_passcode_setup
+        ? 'Create 4-Digit Passcode'
+        : 'Enter 4-Digit Passcode';
+      $('#btn-snuc-login').textContent = info.needs_passcode_setup ? 'Create Account' : 'Sign In';
+      $('#btn-open-forgot').classList.toggle('hidden', Boolean(info.needs_passcode_setup));
+      $('#login-pin').required = true;
+      $('#login-pin').focus();
+    } catch (err) {
+      errBox.textContent = err.message;
+      errBox.classList.remove('hidden');
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $('#btn-change-phone').addEventListener('click', resetLoginFormToPhone);
+
+  // Smart Step 2: Submit Mobile + 4-Digit Passcode
+  $('#snuc-login-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (state.loginState.step !== 'pin') {
+      $('#btn-check-phone').click();
+      return;
+    }
+    const errBox = $('#auth-error-banner');
+    errBox.classList.add('hidden');
+
+    const email = $('#login-email').value.trim();
+    const rawPhone = $('#login-phone').value.trim();
+    const alias = $('#login-alias').value.trim();
+    const pin = $('#login-pin').value.trim();
+
+    if (!PASSCODE_RE.test(pin)) {
+      errBox.textContent = 'Passcode must be exactly 4 digits (0-9).';
+      errBox.classList.remove('hidden');
+      return;
+    }
+
     const btn = $('#btn-snuc-login');
     btn.disabled = true;
     try {
-      const res = await api.snucLogin(email, rawPhone, alias);
+      const res = await api.snucLogin(email, rawPhone, alias, pin);
       await handlePostAuth(res.user);
     } catch (err) {
       errBox.textContent = err.message;
@@ -1073,13 +1266,36 @@ function bindGlobalEvents() {
     }
   });
 
-  // 2-User Zero-Cloud Demo Mode Sandbox
+  // Forgot Passcode modal (Admin Reset Request + Instant User Self-Reset)
+  $('#btn-open-forgot').addEventListener('click', () => {
+    $('#forgot-phone-label').textContent = $('#login-phone-display').textContent || $('#login-phone').value.trim();
+    $('#forgot-note').value = '';
+    openModal('modal-forgot');
+  });
+  $('#btn-forgot-admin').addEventListener('click', async () => {
+    try {
+      const res = await api.forgotRequest($('#login-phone').value.trim(), $('#forgot-note').value.trim());
+      closeModal('modal-forgot');
+      showToast(res.already_pending ? 'Reset request already sent to Admin.' : 'Reset request sent to Admin!');
+    } catch (err) { showToast(err.message, 'error'); }
+  });
+  $('#btn-forgot-self').addEventListener('click', async () => {
+    if (!window.confirm('Reset your account data for this mobile number? Your old active rides & requests will be cleared so you can set a new 4-digit passcode.')) return;
+    try {
+      await api.forgotSelfReset($('#login-phone').value.trim());
+      closeModal('modal-forgot');
+      resetLoginFormToPhone();
+      showToast('Account data reset — enter your number to set a new passcode.');
+    } catch (err) { showToast(err.message, 'error'); }
+  });
+
+  // 2-User Zero-Cloud Sandbox Mode
   $('#btn-enter-demo').addEventListener('click', enterDemoMode);
   $('#btn-demo-switch').addEventListener('click', async () => {
     if (!state.demoMode) return;
     const nextUser = switchDemoUser();
     state.user = nextUser;
-    $('#demo-active-label').textContent = nextUser.alias;
+    updateDemoBanner(nextUser);
     renderUserHeader();
     await refreshAllData();
     showToast(`Switched to ${nextUser.alias}`);
@@ -1088,7 +1304,6 @@ function bindGlobalEvents() {
     state.demoMode = false;
     state.room = null;
     showAuthGate(state.authConfig || {});
-    showToast('Exited Demo Sandbox');
   });
 
   // Update phone number inside Profile modal
@@ -1172,16 +1387,10 @@ function bindGlobalEvents() {
     if (e.target.classList.contains('modal-backdrop')) e.target.classList.add('hidden');
   });
 
-  // Tab 1 Search, Women-Only toggle & Pulse
+  // Tab 1 Search & Pulse
   $('#browse-search').addEventListener('input', (e) => {
     state.browseFilters.search = e.target.value;
     renderPublicRides();
-  });
-  $('#filter-women-only').addEventListener('click', (e) => {
-    state.browseFilters.women_only = !state.browseFilters.women_only;
-    e.currentTarget.classList.toggle('active', state.browseFilters.women_only);
-    e.currentTarget.setAttribute('aria-pressed', String(state.browseFilters.women_only));
-    loadPublicRides();
   });
   $('#pulse-banner').addEventListener('click', (e) => {
     const chip = e.target.closest('[data-pulse-spot]');
@@ -1198,6 +1407,7 @@ function bindGlobalEvents() {
     const { action, rideId, reqId, reqType, decision, onWaitlist } = btn.dataset;
     try {
       if (action === 'open-request') openRequestModal(rideId, reqType || 'JOIN');
+      else if (action === 'open-dm') await openDmModal(reqId);
       else if (action === 'start-second') {
         const ride = state.publicRides.find((r) => r.id === rideId);
         if (ride) prefillSecondGroup(ride);
@@ -1237,22 +1447,76 @@ function bindGlobalEvents() {
     }
   });
 
-  // Request modal submit
+  // Request modal submit -> starts Pre-Join DM with Host immediately!
   $('#request-seat-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     try {
-      await svc().requestRide($('#req-ride-id').value, {
+      const res = await svc().requestRide($('#req-ride-id').value, {
         request_type: $('#req-type').value || 'JOIN',
         party_size: Number($('#req-party-size').value) || 1,
         luggage_size: $('#req-luggage').value || 'SMALL',
       });
       closeModal('modal-request');
-      showToast('Request sent');
       await loadMyRadar({ silent: true });
+      if (res.request?.id) {
+        await openDmModal(res.request.id);
+      } else {
+        showToast('DM started with host');
+      }
     } catch (err) {
       if (err.data?.code === 'GEOFENCE_REQUIRED') { closeModal('modal-request'); showGeoGate(); return; }
       showToast(err.message, err.status === 429 ? 'warn' : 'error');
     }
+  });
+
+  // Pre-Join DM controls
+  const sendDmText = async (text) => {
+    const reqId = state.activeDm.reqId;
+    if (!reqId || !text.trim()) return;
+    try {
+      await svc().postRequestDm(reqId, text.trim());
+      await refreshDm();
+    } catch (err) { showToast(err.message, err.status === 400 || err.status === 429 ? 'warn' : 'error'); }
+  };
+  $('#dm-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const input = $('#dm-input');
+    const txt = input.value.trim();
+    if (!txt) return;
+    input.value = '';
+    await sendDmText(txt);
+  });
+  $$('[data-dm-quick]').forEach((chip) => chip.addEventListener('click', () => sendDmText(chip.dataset.dmQuick)));
+
+  $('#btn-dm-confirm').addEventListener('click', async () => {
+    const reqId = state.activeDm.reqId;
+    if (!reqId) return;
+    try {
+      const res = await svc().confirmRequest(reqId);
+      if (res.status === 'ACCEPTED' && res.room_id) {
+        closeDmModal();
+        showToast('Both confirmed! Ride Group unlocked.');
+        await Promise.all([loadActiveRoom(), loadMyRadar({ silent: true }), loadPublicRides()]);
+        switchTab('room');
+      } else {
+        showToast('Confirmed! Waiting for the other rider to confirm.');
+        await refreshDm();
+        await loadMyRadar({ silent: true });
+      }
+    } catch (err) { showToast(err.message, 'error'); }
+  });
+
+  $('#btn-dm-decline').addEventListener('click', async () => {
+    const reqId = state.activeDm.reqId;
+    const role = state.activeDm.data?.my_role;
+    if (!reqId) return;
+    try {
+      if (role === 'HOST') await svc().respondRequest(reqId, 'DECLINE');
+      else await svc().cancelRequest(reqId);
+      closeDmModal();
+      showToast(role === 'HOST' ? 'Request declined' : 'Request cancelled');
+      await loadMyRadar({ silent: true });
+    } catch (err) { showToast(err.message, 'error'); }
   });
 
   // Tab 2 controls

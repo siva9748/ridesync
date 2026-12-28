@@ -19,7 +19,7 @@ export function initDemoSandbox() {
   const userA = {
     id: 'demo_user_a',
     campus: 'SNUC',
-    alias: 'Ananya (Demo A)',
+    alias: 'User A',
     phone_number: '+919876500001',
     current_status: 'PUBLIC_RIDE_ACTIVE',
     last_active_tab: 'browse',
@@ -31,7 +31,7 @@ export function initDemoSandbox() {
   const userB = {
     id: 'demo_user_b',
     campus: 'SNUC',
-    alias: 'Rohan (Demo B)',
+    alias: 'User B',
     phone_number: '+919876500002',
     current_status: 'IDLE',
     last_active_tab: 'browse',
@@ -70,6 +70,7 @@ export function initDemoSandbox() {
     users: { [userA.id]: userA, [userB.id]: userB },
     rides: [sampleRide],
     requests: [],
+    dmMessages: {},
     waitlist: [],
     room: null,
     completedCount: 12,
@@ -176,7 +177,7 @@ export const demoApi = {
   deleteRide: async (rideId) => {
     const r = store.rides.find((x) => x.id === rideId);
     if (r) r.status = 'CANCELLED';
-    return { ok: true, graceful: true, message: 'Ride cancelled (Demo).' };
+    return { ok: true, graceful: true, message: 'Ride cancelled.' };
   },
 
   requestRide: async (rideId, payload = {}) => {
@@ -190,12 +191,17 @@ export const demoApi = {
     const req = {
       id: makeId('req'),
       ride_id: rideId,
+      host_id: ride.creator_id,
+      host_alias: store.users[ride.creator_id]?.alias || 'Host',
       requester_id: uid,
       requester_alias: u.alias,
       requester_campus: u.campus,
       requester_party_size: Number(payload.party_size) || 1,
       requester_luggage: payload.luggage_size || 'SMALL',
       request_type: payload.request_type || 'JOIN',
+      host_confirmed: false,
+      requester_confirmed: false,
+      dm_count: 0,
       status: 'PENDING',
       created_at: nowIso(0),
       target_ride: {
@@ -205,7 +211,71 @@ export const demoApi = {
       },
     };
     store.requests.push(req);
+    store.dmMessages[req.id] = [];
     return { request: req };
+  },
+
+  getRequestDm: async (reqId) => {
+    const uid = store.activeUserId;
+    const req = store.requests.find((q) => q.id === reqId);
+    if (!req) throw new Error('Request not found.');
+    const myRole = uid === req.host_id ? 'HOST' : 'REQUESTER';
+    return {
+      request: { ...req, dm_count: (store.dmMessages[reqId] || []).length },
+      my_role: myRole,
+      my_confirmed: myRole === 'HOST' ? req.host_confirmed : req.requester_confirmed,
+      other_confirmed: myRole === 'HOST' ? req.requester_confirmed : req.host_confirmed,
+      room_id: req.status === 'ACCEPTED' && store.room ? store.room.id : null,
+      messages: [...(store.dmMessages[reqId] || [])],
+    };
+  },
+
+  postRequestDm: async (reqId, body) => {
+    const u = store.users[store.activeUserId];
+    const msg = {
+      id: makeId('dm'),
+      request_id: reqId,
+      sender_id: u.id,
+      sender_alias: u.alias,
+      body,
+      is_system: false,
+      created_at: nowIso(0),
+    };
+    if (!store.dmMessages[reqId]) store.dmMessages[reqId] = [];
+    store.dmMessages[reqId].push(msg);
+    const req = store.requests.find((q) => q.id === reqId);
+    if (req) req.dm_count = store.dmMessages[reqId].length;
+    return { message: msg };
+  },
+
+  confirmRequest: async (reqId) => {
+    const uid = store.activeUserId;
+    const u = store.users[uid];
+    const req = store.requests.find((q) => q.id === reqId);
+    if (!req) throw new Error('Request not found.');
+    const isHost = uid === req.host_id;
+    if (isHost) req.host_confirmed = true;
+    else req.requester_confirmed = true;
+    if (!store.dmMessages[reqId]) store.dmMessages[reqId] = [];
+    store.dmMessages[reqId].push({
+      id: makeId('dm'),
+      request_id: reqId,
+      sender_id: u.id,
+      sender_alias: u.alias,
+      body: `${u.alias} confirmed to join the ride.`,
+      is_system: true,
+      created_at: nowIso(0),
+    });
+    if (req.host_confirmed && req.requester_confirmed) {
+      return demoApi.respondRequest(reqId, 'ACCEPT');
+    }
+    return {
+      ok: true,
+      status: 'WAITING_OTHER',
+      host_confirmed: req.host_confirmed,
+      requester_confirmed: req.requester_confirmed,
+      room_id: null,
+    };
   },
 
   respondRequest: async (reqId, action) => {
@@ -270,7 +340,7 @@ export const demoApi = {
             id: makeId('msg'),
             sender_id: requester.id,
             sender_alias: requester.alias,
-            body: `${requester.alias} joined the Demo Ride Room.`,
+            body: `${requester.alias} joined the ride room.`,
             is_system: true,
             created_at: nowIso(0),
           },
@@ -366,7 +436,7 @@ export const demoApi = {
     return { ok: true };
   },
 
-  flagCoRider: async () => ({ recorded: true, message: 'Flag recorded in Demo Sandbox.' }),
+  flagCoRider: async () => ({ recorded: true, message: 'Flag recorded confidentially.' }),
 
   updateAlias: async (alias) => {
     store.users[store.activeUserId].alias = alias;

@@ -124,6 +124,8 @@ def serialize_join_request(row: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": row["id"],
         "ride_id": row["ride_id"],
+        "host_id": row.get("host_id"),
+        "host_alias": row.get("host_alias") or "Host",
         "requester_id": row["requester_id"],
         "requester_alias": row["requester_alias"],
         "requester_campus": row["requester_campus"],
@@ -134,6 +136,9 @@ def serialize_join_request(row: dict[str, Any]) -> dict[str, Any]:
         "requester_drop_spot": row["requester_drop_spot"],
         "requester_drop_label": drop_short,
         "request_type": row["request_type"],
+        "host_confirmed": bool(row.get("host_confirmed", 0)),
+        "requester_confirmed": bool(row.get("requester_confirmed", 0)),
+        "dm_count": int(row.get("dm_count", 0)),
         "status": row["status"],
         "created_at": row["created_at"],
         "target_ride": {
@@ -154,13 +159,17 @@ def fetch_join_request_view(conn: Any, req_id: str) -> dict[str, Any] | None:
                u.alias AS requester_alias,
                u.campus AS requester_campus,
                u.completed_rides AS requester_verified_rides,
+               r.creator_id AS host_id,
+               h.alias AS host_alias,
                r.spot_code AS target_spot_code,
                r.custom_spot_label AS target_custom_label,
                r.window_start AS target_window_start,
-               r.status AS target_status
+               r.status AS target_status,
+               (SELECT COUNT(*) FROM dm_messages dm WHERE dm.request_id = jr.id) AS dm_count
         FROM join_requests jr
         JOIN anon_users u ON u.id = jr.requester_id
         JOIN rides r ON r.id = jr.ride_id
+        JOIN anon_users h ON h.id = r.creator_id
         WHERE jr.id = ?
         """,
         (req_id,),

@@ -45,14 +45,62 @@ async def auth_config(request: Request) -> JSONResponse:
     )
 
 
+async def check_phone(request: Request) -> JSONResponse:
+    """Smart login step 1: check if phone is already registered."""
+    body, err = await read_json(request)
+    if err:
+        return err
+    raw_phone = str(body.get("phone") or "").strip()
+    try:
+        info = auth.check_phone_status(get_db(request), raw_phone)
+    except auth.AuthError as exc:
+        return json_error(str(exc), exc.status_code)
+    return JSONResponse(info)
+
+
+async def forgot_passcode_request(request: Request) -> JSONResponse:
+    """Submit a passcode reset request to the Admin Portal queue."""
+    body, err = await read_json(request)
+    if err:
+        return err
+    raw_phone = str(body.get("phone") or "").strip()
+    note = str(body.get("note") or "").strip()
+    try:
+        res = auth.request_passcode_reset(get_db(request), raw_phone, note=note)
+    except auth.AuthError as exc:
+        return json_error(str(exc), exc.status_code)
+    return JSONResponse(res)
+
+
+async def forgot_passcode_self_reset(request: Request) -> JSONResponse:
+    """Reset/wipe a forgotten account's data on the user's end so they can register a new 4-digit passcode."""
+    body, err = await read_json(request)
+    if err:
+        return err
+    raw_phone = str(body.get("phone") or "").strip()
+    try:
+        affected_rooms = auth.self_reset_account_by_phone(get_db(request), raw_phone)
+    except auth.AuthError as exc:
+        return json_error(str(exc), exc.status_code)
+
+    hub = get_hub(request)
+    for room_id in affected_rooms:
+        await hub.broadcast(room_id, "member_left", {"room_id": room_id, "room_closed": False})
+
+    resp = JSONResponse({"ok": True, "reset": True})
+    auth.clear_session_cookie(resp)
+    return resp
+
+
 async def snuc_login(request: Request) -> JSONResponse:
-    """Primary login: SNUC email regex (name<8-digits>@snuchennai.edu.in) + 10-digit phone."""
+    """Primary login: unique 10-digit mobile + 4-digit passcode (+ optional SNUC email)."""
     body, err = await read_json(request)
     if err:
         return err
 
     raw_email = str(body.get("email") or "").strip()
     raw_phone = str(body.get("phone") or "").strip()
+    raw_passcode = body.get("passcode")
     raw_alias = body.get("alias")
     clean_alias: str | None = None
     if raw_alias is not None and str(raw_alias).strip():
@@ -63,13 +111,19 @@ async def snuc_login(request: Request) -> JSONResponse:
 
     db = get_db(request)
     try:
-        user = auth.resolve_snuc_regex_login(db, raw_email, raw_phone, custom_alias=clean_alias)
+        user = auth.resolve_snuc_regex_login(
+            db,
+            raw_email,
+            raw_phone,
+            custom_alias=clean_alias,
+            passcode=raw_passcode,
+        )
     except auth.AuthError as exc:
         return json_error(str(exc), exc.status_code)
     finally:
         del raw_email
 
-    db.record_user_action(user["id"], "SIGN_IN", "Signed in with SNUC email & phone")
+    db.record_user_action(user["id"], "SIGN_IN", "Signed in")
     with db.connection() as conn:
         fresh = conn.execute("SELECT * FROM anon_users WHERE id = ?", (user["id"],)).fetchone()
         if fresh:

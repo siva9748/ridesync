@@ -78,6 +78,7 @@ CREATE TABLE IF NOT EXISTS anon_users (
     alias TEXT NOT NULL,
     phone_number TEXT,
     phone_hmac TEXT,
+    passcode_hash TEXT,
     current_status TEXT NOT NULL DEFAULT 'IDLE',
     last_active_tab TEXT NOT NULL DEFAULT 'browse',
     last_seen_at TEXT,
@@ -94,6 +95,17 @@ CREATE TABLE IF NOT EXISTS anon_users (
     last_spot_at TEXT,
     geofence_verified_at TEXT,
     created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS passcode_reset_requests (
+    id TEXT PRIMARY KEY,
+    user_id TEXT REFERENCES anon_users(id) ON DELETE CASCADE,
+    phone_number TEXT NOT NULL,
+    phone_hmac TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'PENDING' CHECK(status IN ('PENDING', 'RESOLVED', 'DISMISSED')),
+    created_at TEXT NOT NULL,
+    resolved_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS user_actions (
@@ -174,7 +186,19 @@ CREATE TABLE IF NOT EXISTS join_requests (
     requester_luggage TEXT NOT NULL DEFAULT 'SMALL',
     requester_drop_spot TEXT NOT NULL,
     request_type TEXT NOT NULL DEFAULT 'JOIN' CHECK(request_type IN ('JOIN', 'BEACON_PING', 'GROUP_MERGE')),
+    host_confirmed INTEGER NOT NULL DEFAULT 0,
+    requester_confirmed INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'PENDING' CHECK(status IN ('PENDING', 'ACCEPTED', 'DECLINED', 'CANCELLED')),
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS dm_messages (
+    id TEXT PRIMARY KEY,
+    request_id TEXT NOT NULL REFERENCES join_requests(id) ON DELETE CASCADE,
+    sender_id TEXT NOT NULL REFERENCES anon_users(id) ON DELETE CASCADE,
+    sender_alias TEXT NOT NULL,
+    body TEXT NOT NULL,
+    is_system INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
 
@@ -230,6 +254,8 @@ CREATE INDEX IF NOT EXISTS idx_join_req_ride ON join_requests(ride_id, status);
 CREATE INDEX IF NOT EXISTS idx_join_req_requester ON join_requests(requester_id, status);
 CREATE INDEX IF NOT EXISTS idx_flags_target ON abuse_flags(target_user_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_user_actions_user ON user_actions(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_dm_messages_req ON dm_messages(request_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_reset_req_status ON passcode_reset_requests(status, created_at DESC);
 """
 
 # Created separately so legacy DBs with duplicate rows do not abort startup.
@@ -243,6 +269,8 @@ UNIQUE_INDEXES_SQL = (
     "ON join_requests(ride_id, requester_id) WHERE status = 'PENDING'",
     # Fast dual-hash cooldown lookup by phone_hmac (created after _migrate adds phone_hmac).
     "CREATE INDEX IF NOT EXISTS idx_anon_users_phone_hmac ON anon_users(phone_hmac)",
+    # Unique mobile number per account (partial index so legacy NULL rows don't conflict).
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_anon_users_phone_hmac ON anon_users(phone_hmac) WHERE phone_hmac IS NOT NULL",
 )
 
 # Columns added after v1 — applied to pre-existing DB files via ALTER TABLE.
@@ -250,6 +278,7 @@ _MIGRATION_COLUMNS = {
     "anon_users": (
         ("phone_number", "TEXT"),
         ("phone_hmac", "TEXT"),
+        ("passcode_hash", "TEXT"),
         ("current_status", "TEXT NOT NULL DEFAULT 'IDLE'"),
         ("last_active_tab", "TEXT NOT NULL DEFAULT 'browse'"),
         ("last_seen_at", "TEXT"),
@@ -259,6 +288,10 @@ _MIGRATION_COLUMNS = {
         ("last_spot_code", "TEXT"),
         ("last_spot_at", "TEXT"),
         ("geofence_verified_at", "TEXT"),
+    ),
+    "join_requests": (
+        ("host_confirmed", "INTEGER NOT NULL DEFAULT 0"),
+        ("requester_confirmed", "INTEGER NOT NULL DEFAULT 0"),
     ),
     "rides": (
         ("custom_spot_label", "TEXT"),
@@ -395,14 +428,18 @@ class Database:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
 
         # Rebuild legacy tables that still carry removed NOT NULL columns (`rides.mode`, `ride_rooms.direction`)
-        # or older `preferred_app` CHECK constraints missing `'TAXI'`.
+        # or older `preferred_app` CHECK constraints missing `'TAXI'`, or the old 24h TTL CHECK.
         ride_cols = {row["name"] for row in conn.execute("PRAGMA table_info(rides)")}
         room_cols = {row["name"] for row in conn.execute("PRAGMA table_info(ride_rooms)")}
         rides_ddl_row = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='rides'"
         ).fetchone()
         rides_ddl = rides_ddl_row["sql"] if rides_ddl_row and rides_ddl_row["sql"] else ""
-        needs_rides_rebuild = ("mode" in ride_cols) or ("'TAXI'" not in rides_ddl)
+        needs_rides_rebuild = (
+            ("mode" in ride_cols)
+            or ("'TAXI'" not in rides_ddl)
+            or ("<= 1.00069444" in rides_ddl)
+        )
         if needs_rides_rebuild or "direction" in room_cols:
             conn.execute("PRAGMA foreign_keys = OFF;")
             try:

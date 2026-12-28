@@ -201,7 +201,7 @@ async def create_ride(request: Request) -> JSONResponse:
         return json_error("External links are not allowed in round-trip time.", 400)
 
     now = utcnow()
-    max_horizon = now + timedelta(hours=24)
+    max_horizon = now + timedelta(days=30)
 
     raw_start = body.get("ride_time") or body.get("window_start")
     raw_end = body.get("window_end")
@@ -222,7 +222,7 @@ async def create_ride(request: Request) -> JSONResponse:
     if start_dt < now - timedelta(minutes=15):
         return json_error("Departure window cannot be in the past.", 400)
     if start_dt > max_horizon:
-        return json_error("Rides can only be posted within the next 24 hours.", 400)
+        return json_error("Rides can be posted up to 30 days ahead.", 400)
     if end_dt < start_dt:
         return json_error("End time must be after or equal to start time.", 400)
     if (end_dt - start_dt) > timedelta(hours=4):
@@ -358,13 +358,17 @@ async def get_my_rides(request: Request) -> JSONResponse:
                    u.alias AS requester_alias,
                    u.campus AS requester_campus,
                    u.completed_rides AS requester_verified_rides,
+                   r.creator_id AS host_id,
+                   h.alias AS host_alias,
                    r.spot_code AS target_spot_code,
                    r.custom_spot_label AS target_custom_label,
                    r.window_start AS target_window_start,
-                   r.status AS target_status
+                   r.status AS target_status,
+                   (SELECT COUNT(*) FROM dm_messages dm WHERE dm.request_id = jr.id) AS dm_count
             FROM join_requests jr
             JOIN anon_users u ON u.id = jr.requester_id
             JOIN rides r ON r.id = jr.ride_id
+            JOIN anon_users h ON h.id = r.creator_id
             WHERE r.creator_id = ? AND r.status IN ('ACTIVE', 'FULL')
               AND r.expires_at > ? AND jr.status = 'PENDING'
             ORDER BY jr.created_at ASC
@@ -378,13 +382,17 @@ async def get_my_rides(request: Request) -> JSONResponse:
                    u.alias AS requester_alias,
                    u.campus AS requester_campus,
                    u.completed_rides AS requester_verified_rides,
+                   r.creator_id AS host_id,
+                   h.alias AS host_alias,
                    r.spot_code AS target_spot_code,
                    r.custom_spot_label AS target_custom_label,
                    r.window_start AS target_window_start,
-                   r.status AS target_status
+                   r.status AS target_status,
+                   (SELECT COUNT(*) FROM dm_messages dm WHERE dm.request_id = jr.id) AS dm_count
             FROM join_requests jr
             JOIN anon_users u ON u.id = jr.requester_id
             JOIN rides r ON r.id = jr.ride_id
+            JOIN anon_users h ON h.id = r.creator_id
             WHERE jr.requester_id = ? AND jr.status = 'PENDING'
               AND r.status IN ('ACTIVE', 'FULL') AND r.expires_at > ?
             ORDER BY jr.created_at DESC
@@ -700,6 +708,186 @@ async def create_join_request(request: Request) -> JSONResponse:
     return JSONResponse({"request": view}, status_code=201)
 
 
+async def get_request_dm(request: Request) -> JSONResponse:
+    """Fetch 1-on-1 pre-join negotiation DM between host and requester (no phone numbers shared)."""
+    user, err = require_user(request)
+    if err:
+        return err
+
+    req_id = request.path_params["req_id"]
+    with get_db(request).connection() as conn:
+        view = fetch_join_request_view(conn, req_id)
+        if not view:
+            return json_error("Request not found.", 404)
+        if user["id"] not in (view["host_id"], view["requester_id"]):
+            return json_error("Access denied.", 403)
+        ride = conn.execute("SELECT room_id FROM rides WHERE id = ?", (view["ride_id"],)).fetchone()
+        msgs = conn.execute(
+            """
+            SELECT id, request_id, sender_id, sender_alias, body, is_system, created_at
+            FROM dm_messages
+            WHERE request_id = ?
+            ORDER BY created_at ASC
+            LIMIT 100
+            """,
+            (req_id,),
+        ).fetchall()
+
+    my_role = "HOST" if user["id"] == view["host_id"] else "REQUESTER"
+    return JSONResponse(
+        {
+            "request": view,
+            "my_role": my_role,
+            "my_confirmed": view["host_confirmed"] if my_role == "HOST" else view["requester_confirmed"],
+            "other_confirmed": view["requester_confirmed"] if my_role == "HOST" else view["host_confirmed"],
+            "room_id": ride["room_id"] if (ride and view["status"] == "ACCEPTED") else None,
+            "messages": [
+                {
+                    "id": m["id"],
+                    "request_id": m["request_id"],
+                    "sender_id": m["sender_id"],
+                    "sender_alias": m["sender_alias"],
+                    "body": m["body"],
+                    "is_system": bool(m["is_system"]),
+                    "created_at": m["created_at"],
+                }
+                for m in msgs
+            ],
+        }
+    )
+
+
+async def post_request_dm(request: Request) -> JSONResponse:
+    """Send a pre-join DM message (links, emails & phone numbers blocked until mutual join)."""
+    user, err = require_user(request)
+    if err:
+        return err
+
+    db = get_db(request)
+    antispam.ensure_not_in_account_cooldown(user, db)
+
+    body, json_err = await read_json(request)
+    if json_err:
+        return json_err
+
+    req_id = request.path_params["req_id"]
+    cleaned = antispam.validate_chat_message(user["id"], str(body.get("body") or ""))
+    now_iso = iso_now()
+
+    with db.connection() as conn:
+        row = conn.execute(
+            """
+            SELECT jr.id, jr.requester_id, jr.status, r.creator_id AS host_id
+            FROM join_requests jr JOIN rides r ON r.id = jr.ride_id
+            WHERE jr.id = ?
+            """,
+            (req_id,),
+        ).fetchone()
+        if not row:
+            return json_error("Request not found.", 404)
+        if user["id"] not in (row["host_id"], row["requester_id"]):
+            return json_error("Access denied.", 403)
+        if row["status"] != "PENDING":
+            return json_error("This negotiation DM is closed.", 409)
+
+        msg_id = generate_id("dm")
+        conn.execute(
+            """
+            INSERT INTO dm_messages (id, request_id, sender_id, sender_alias, body, is_system, created_at)
+            VALUES (?, ?, ?, ?, ?, 0, ?)
+            """,
+            (msg_id, req_id, user["id"], user["alias"], cleaned, now_iso),
+        )
+
+    return JSONResponse(
+        {
+            "message": {
+                "id": msg_id,
+                "request_id": req_id,
+                "sender_id": user["id"],
+                "sender_alias": user["alias"],
+                "body": cleaned,
+                "is_system": False,
+                "created_at": now_iso,
+            }
+        },
+        status_code=201,
+    )
+
+
+async def confirm_join_request(request: Request) -> JSONResponse:
+    """2-sided mutual confirmation inside pre-join DM.
+
+    Both host and requester must confirm before the requester joins the Ride Group
+    and phone numbers are unlocked.
+    """
+    user, err = require_user(request)
+    if err:
+        return err
+
+    req_id = request.path_params["req_id"]
+    db = get_db(request)
+    now_iso = iso_now()
+
+    both_confirmed = False
+    host_conf = False
+    req_conf = False
+
+    with db.connection() as conn:
+        row = conn.execute(
+            """
+            SELECT jr.*, r.creator_id AS host_id
+            FROM join_requests jr JOIN rides r ON r.id = jr.ride_id
+            WHERE jr.id = ?
+            """,
+            (req_id,),
+        ).fetchone()
+        if not row:
+            return json_error("Request not found.", 404)
+        if user["id"] not in (row["host_id"], row["requester_id"]):
+            return json_error("Access denied.", 403)
+        if row["status"] != "PENDING":
+            return json_error("This request is already processed.", 409)
+
+        is_host = user["id"] == row["host_id"]
+        host_conf = True if is_host else bool(row["host_confirmed"])
+        req_conf = True if not is_host else bool(row["requester_confirmed"])
+
+        col = "host_confirmed" if is_host else "requester_confirmed"
+        already = bool(row[col])
+        conn.execute(f"UPDATE join_requests SET {col} = 1 WHERE id = ?", (req_id,))
+        if not already:
+            conn.execute(
+                """
+                INSERT INTO dm_messages (id, request_id, sender_id, sender_alias, body, is_system, created_at)
+                VALUES (?, ?, ?, ?, ?, 1, ?)
+                """,
+                (
+                    generate_id("dm"),
+                    req_id,
+                    user["id"],
+                    user["alias"],
+                    f"{user['alias']} confirmed to join the ride.",
+                    now_iso,
+                ),
+            )
+        both_confirmed = host_conf and req_conf
+
+    if not both_confirmed:
+        return JSONResponse(
+            {
+                "ok": True,
+                "status": "WAITING_OTHER",
+                "host_confirmed": host_conf,
+                "requester_confirmed": req_conf,
+                "room_id": None,
+            }
+        )
+
+    # Both host & requester confirmed -> finalize Ride Group join!
+    return await _finalize_accept_request(request, req_id, bypass_host_check=True)
+
+
 async def respond_join_request(request: Request) -> JSONResponse:
     user, err = require_user(request)
     if err:
@@ -714,6 +902,40 @@ async def respond_join_request(request: Request) -> JSONResponse:
         return json_error("action must be ACCEPT or DECLINE.", 400)
 
     req_id = request.path_params["req_id"]
+    if action == "DECLINE":
+        db = get_db(request)
+        with db.connection() as conn:
+            req_raw = conn.execute(
+                """
+                SELECT jr.*, u.alias AS requester_alias, r.creator_id AS host_id
+                FROM join_requests jr
+                JOIN anon_users u ON u.id = jr.requester_id
+                JOIN rides r ON r.id = jr.ride_id
+                WHERE jr.id = ?
+                """,
+                (req_id,),
+            ).fetchone()
+            if not req_raw:
+                return json_error("Request not found.", 404)
+            if req_raw["host_id"] != user["id"]:
+                return json_error("Only the ride creator can respond to this request.", 403)
+            if req_raw["status"] != "PENDING":
+                return json_error("This request has already been processed.", 409)
+            conn.execute("UPDATE join_requests SET status = 'DECLINED' WHERE id = ?", (req_id,))
+            conn.commit()
+            db.record_user_action(
+                user["id"], "REQUEST_DECLINED", f"Declined request from {req_raw['requester_alias']}", req_id
+            )
+        return JSONResponse({"ok": True, "status": "DECLINED", "room_id": None})
+
+    return await _finalize_accept_request(request, req_id, bypass_host_check=False)
+
+
+async def _finalize_accept_request(request: Request, req_id: str, *, bypass_host_check: bool) -> JSONResponse:
+    user, err = require_user(request)
+    if err:
+        return err
+
     db = get_db(request)
     hub = get_hub(request)
     now_iso = utcnow().isoformat()
@@ -739,18 +961,10 @@ async def respond_join_request(request: Request) -> JSONResponse:
             return json_error("Target ride not found.", 404)
         ride = dict(ride_raw)
 
-        if ride["creator_id"] != user["id"]:
+        if not bypass_host_check and ride["creator_id"] != user["id"]:
             return json_error("Only the ride creator can respond to this request.", 403)
         if req["status"] != "PENDING":
             return json_error("This request has already been processed.", 409)
-
-        if action == "DECLINE":
-            conn.execute("UPDATE join_requests SET status = 'DECLINED' WHERE id = ?", (req_id,))
-            conn.commit()
-            db.record_user_action(
-                user["id"], "REQUEST_DECLINED", f"Declined request from {req['requester_alias']}", req_id
-            )
-            return JSONResponse({"ok": True, "status": "DECLINED", "room_id": None})
 
         if ride["status"] != "ACTIVE" or ride["expires_at"] <= now_iso:
             return json_error("This ride is no longer accepting seats.", 409)
@@ -908,11 +1122,32 @@ async def respond_join_request(request: Request) -> JSONResponse:
             "UPDATE rides SET seats_taken = ?, total_seats = ?, status = ?, room_id = ? WHERE id = ?",
             (total_riders, effective_total, new_status, room_id, ride["id"]),
         )
-        conn.execute("UPDATE join_requests SET status = 'ACCEPTED' WHERE id = ?", (req_id,))
+        conn.execute(
+            "UPDATE join_requests SET status = 'ACCEPTED', host_confirmed = 1, requester_confirmed = 1 WHERE id = ?",
+            (req_id,),
+        )
         conn.execute(
             "UPDATE join_requests SET status = 'CANCELLED' WHERE requester_id = ? AND status = 'PENDING' AND id != ?",
             (req["requester_id"], req_id),
         )
+        if new_status == "FULL":
+            # Auto-close remaining open DMs on this ride now that it's full
+            other_pending = conn.execute(
+                "SELECT id FROM join_requests WHERE ride_id = ? AND status = 'PENDING' AND id != ?",
+                (ride["id"], req_id),
+            ).fetchall()
+            for op in other_pending:
+                conn.execute(
+                    """
+                    INSERT INTO dm_messages (id, request_id, sender_id, sender_alias, body, is_system, created_at)
+                    VALUES (?, ?, ?, 'RideSync', 'This ride is now full.', 1, ?)
+                    """,
+                    (generate_id("dm"), op["id"], ride["creator_id"], now_iso),
+                )
+            conn.execute(
+                "UPDATE join_requests SET status = 'CANCELLED' WHERE ride_id = ? AND status = 'PENDING' AND id != ?",
+                (ride["id"], req_id),
+            )
         conn.execute(
             "DELETE FROM waitlist_entries WHERE ride_id = ? AND user_id = ?",
             (ride["id"], req["requester_id"]),

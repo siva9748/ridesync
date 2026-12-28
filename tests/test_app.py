@@ -669,10 +669,14 @@ class CarpoolPWATestSuite(unittest.TestCase):
         self.assertIn("Official SNUC college mail", root.text)
         self.assertIn("My Rides", root.text)
         self.assertIn('id="btn-profile"', root.text)
-        self.assertIn('id="filter-women-only"', root.text)
         self.assertIn('id="post-women-only"', root.text)
+        self.assertIn('id="modal-dm"', root.text)
+        self.assertIn('id="modal-forgot"', root.text)
+        self.assertIn('id="btn-theme-toggle"', root.text)
+        self.assertIn("Group", root.text)
+        self.assertNotIn('id="filter-women-only"', root.text)
         self.assertIn("Vehicle Type", root.text)
-        self.assertIn("Try Demo Mode", root.text)
+        self.assertIn("Try Sandbox Mode", root.text)
         for gone in (
             "Fare Split",
             "UPI QR",
@@ -691,7 +695,7 @@ class CarpoolPWATestSuite(unittest.TestCase):
         sw = client.get("/sw.js")
         self.assertEqual(sw.status_code, 200)
         self.assertEqual(sw.headers.get("service-worker-allowed"), "/")
-        self.assertIn("ridesync-shell-v9", sw.text)
+        self.assertIn("ridesync-shell-v12", sw.text)
         self.assertIn("helpers.js", sw.text)
         self.assertIn("demo.js", sw.text)
 
@@ -981,6 +985,128 @@ class CarpoolPWATestSuite(unittest.TestCase):
         bk = admin_client.get("/admin/api/backup")
         self.assertEqual(bk.status_code, 200)
         self.assertTrue(bk.content.startswith(b"SQLite format 3\x00"))
+
+    # ------------------------------------------------------------------
+    # 12. v4: 4-Digit Passcode, Lockout, Resets, >24h Rides & Pre-Join DM Mutual Confirm
+    # ------------------------------------------------------------------
+
+    def test_v4_passcode_lockout_resets_future_rides_and_prejoin_dm(self) -> None:
+        from app.admin_server import create_admin_app
+
+        auth.reset_passcode_rate_limits()
+        host = TestClient(self.app)
+        guest = TestClient(self.app)
+        admin_client = TestClient(create_admin_app(db_path=self.db_path))
+
+        # 1. Smart phone check -> new phone needs passcode setup
+        chk1 = host.post("/api/auth/check-phone", json={"phone": "9444411111"}).json()
+        self.assertFalse(chk1["exists"])
+        self.assertTrue(chk1["needs_passcode_setup"])
+
+        # Bad passcode rejected
+        self.assertEqual(
+            host.post("/api/auth/login", json={"phone": "9444411111", "alias": "HostV4", "passcode": "12"}).status_code,
+            400,
+        )
+
+        # Register with 4-digit passcode
+        self.assertEqual(
+            host.post("/api/auth/login", json={"phone": "9444411111", "alias": "HostV4", "passcode": "4321"}).status_code,
+            200,
+        )
+        chk2 = host.post("/api/auth/check-phone", json={"phone": "9444411111"}).json()
+        self.assertTrue(chk2["exists"])
+        self.assertFalse(chk2["needs_passcode_setup"])
+
+        # 5 wrong attempts trigger 429 brute-force lockout
+        attacker = TestClient(self.app)
+        for _ in range(config.PASSCODE_MAX_ATTEMPTS):
+            self.assertEqual(
+                attacker.post("/api/auth/login", json={"phone": "9444411111", "passcode": "0000"}).status_code,
+                401,
+            )
+        self.assertEqual(
+            attacker.post("/api/auth/login", json={"phone": "9444411111", "passcode": "4321"}).status_code,
+            429,
+        )
+
+        # Forgot passcode -> Admin Reset Request -> Admin generates Temp PIN -> unlocks & logs in
+        fr = attacker.post("/api/auth/forgot-request", json={"phone": "9444411111", "note": "Forgot PIN"}).json()
+        self.assertTrue(fr["ok"])
+        ov = admin_client.get("/admin/api/overview").json()
+        self.assertEqual(len(ov["reset_requests"]), 1)
+        rst_id = ov["reset_requests"][0]["id"]
+        temp_pin = admin_client.post(f"/admin/api/resets/{rst_id}/temp-pin").json()["temp_pin"]
+        self.assertEqual(len(temp_pin), 4)
+        self.assertEqual(
+            host.post("/api/auth/login", json={"phone": "9444411111", "passcode": temp_pin}).status_code,
+            200,
+        )
+
+        # Guest signs in with 4-digit passcode; both verify campus geofence
+        self.assertEqual(
+            guest.post("/api/auth/login", json={"phone": "9444422222", "alias": "GuestV4", "passcode": "9876"}).status_code,
+            200,
+        )
+        for c in (host, guest):
+            self.assertEqual(
+                c.post("/api/auth/verify-location", json={"lat": 12.752, "lng": 80.1973, "accuracy": 25}).status_code,
+                200,
+            )
+
+        # 2. Future ride beyond 24h (5 days ahead) succeeds; past ride fails
+        future_start = (datetime.now(timezone.utc) + timedelta(days=5)).isoformat()
+        past_start = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+        self.assertEqual(
+            host.post("/api/rides", json={"destination": "Airport", "ride_time": past_start}).status_code,
+            400,
+        )
+        fut = host.post("/api/rides", json={"destination": "Airport", "ride_time": future_start, "vehicle_type": "TAXI"})
+        self.assertEqual(fut.status_code, 201, fut.text)
+        ride_id = fut.json()["ride"]["id"]
+
+        # 3. Pre-Join 1-on-1 DM Negotiation (zero phone numbers shared) + 2-sided Mutual Confirm
+        req_id = guest.post(f"/api/rides/{ride_id}/request", json={}).json()["request"]["id"]
+        dm_guest = guest.get(f"/api/requests/{req_id}/dm")
+        self.assertEqual(dm_guest.status_code, 200)
+        self.assertNotIn("9444411111", dm_guest.text)
+
+        # Phone numbers blocked inside Pre-Join DM chat
+        self.assertEqual(
+            guest.post(f"/api/requests/{req_id}/dm", json={"body": "Call me at 9444422222"}).status_code,
+            400,
+        )
+        self.assertEqual(
+            guest.post(f"/api/requests/{req_id}/dm", json={"body": "Does 6 PM split work?"}).status_code,
+            201,
+        )
+        self.assertEqual(
+            host.post(f"/api/requests/{req_id}/dm", json={"body": "Yes, works for me!"}).status_code,
+            201,
+        )
+
+        # Only guest confirms -> WAITING_OTHER, NOT in Ride Group yet
+        c1 = guest.post(f"/api/requests/{req_id}/confirm").json()
+        self.assertEqual(c1["status"], "WAITING_OTHER")
+        self.assertIsNone(c1["room_id"])
+        self.assertIsNone(guest.get("/api/rooms/active").json()["room"])
+
+        # Host confirms -> BOTH confirmed -> Ride Group created & phone numbers unlocked!
+        c2 = host.post(f"/api/requests/{req_id}/confirm").json()
+        self.assertEqual(c2["status"], "ACCEPTED")
+        self.assertIsNotNone(c2["room_id"])
+        room = guest.get("/api/rooms/active").json()["room"]
+        phones = {m["alias"]: m["phone_number"] for m in room["members"]}
+        self.assertEqual(phones["HostV4"], "+919444411111")
+
+        # 4. Self-reset account data wipes user so they can register fresh with a new passcode
+        self.assertEqual(guest.post("/api/auth/forgot-reset", json={"phone": "9444422222"}).status_code, 200)
+        chk_after = guest.post("/api/auth/check-phone", json={"phone": "9444422222"}).json()
+        self.assertFalse(chk_after["exists"])
+        self.assertEqual(
+            guest.post("/api/auth/login", json={"phone": "9444422222", "alias": "GuestFresh", "passcode": "1111"}).status_code,
+            200,
+        )
 
 
 if __name__ == "__main__":

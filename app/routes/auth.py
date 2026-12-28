@@ -7,7 +7,7 @@ import urllib.parse
 from starlette.requests import Request
 from starlette.responses import JSONResponse, RedirectResponse, Response
 
-from .. import antispam, auth, config
+from .. import antispam, auth, config, push
 from .common import (
     get_db,
     get_hub,
@@ -30,6 +30,8 @@ async def auth_config(request: Request) -> JSONResponse:
             "announcement": db.get_setting("announcement", ""),
             "microsoft_auth_configured": config.MICROSOFT_AUTH_CONFIGURED,
             "dev_auth_enabled": config.ENABLE_DEV_AUTH,
+            "push_enabled": push.is_configured(),
+            "vapid_public_key": push.public_key(),
             "allowed_domains": list(config.ALLOWED_DOMAINS),
             "geofence": {
                 "enabled": config.ENFORCE_GEOFENCE,

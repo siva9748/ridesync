@@ -146,6 +146,11 @@ ACTION_LOG_MAX_RETURN = _env_int("ACTION_LOG_MAX_RETURN", 50)
 ADMIN_HOST = _env_str("ADMIN_HOST", "127.0.0.1")
 ADMIN_PORT = _env_int("ADMIN_PORT", 8081)
 
+# Web Push (VAPID) — optional; enables OS notification-bar alerts even when app is closed.
+VAPID_PUBLIC_KEY = _env_str("VAPID_PUBLIC_KEY")
+VAPID_PRIVATE_KEY = _env_str("VAPID_PRIVATE_KEY")
+VAPID_SUBJECT = _env_str("VAPID_SUBJECT", "mailto:ridesync@snuchennai.edu.in")
+
 # Anti-Spam & Lifecycle Constants (easy to tune in one place)
 MAX_SPOT_SWITCHES_PER_HOUR = 2
 SPOT_SWITCH_WINDOW_MINUTES = 60

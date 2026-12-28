@@ -3,7 +3,7 @@
  * remain accessible even with weak signal at SSN Main Gate.
  */
 
-const CACHE_NAME = 'ridesync-shell-v17';
+const CACHE_NAME = 'ridesync-shell-v18';
 const SHELL_ASSETS = [
   '/',
   '/manifest.webmanifest',
@@ -97,5 +97,48 @@ self.addEventListener('fetch', (event) => {
         return resp;
       })
       .catch(() => caches.match(request, { ignoreSearch: true }))
+  );
+});
+
+// Web Push: show OS notification-bar alert even when RideSync is closed
+self.addEventListener('push', (event) => {
+  let payload = { title: 'RideSync', body: 'New activity in RideSync.', url: '/', tag: 'ridesync' };
+  if (event.data) {
+    try {
+      const parsed = event.data.json();
+      payload = {
+        title: parsed.title || 'RideSync',
+        body: parsed.body || payload.body,
+        url: parsed.url || '/',
+        tag: parsed.tag || 'ridesync',
+      };
+    } catch {
+      payload.body = event.data.text() || payload.body;
+    }
+  }
+  event.waitUntil(
+    self.registration.showNotification(payload.title, {
+      body: payload.body,
+      icon: '/static/icons/icon-192.png',
+      badge: '/static/icons/icon-192.png',
+      tag: payload.tag,
+      renotify: true,
+      data: { url: payload.url },
+    })
+  );
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const targetUrl = (event.notification.data && event.notification.data.url) || '/';
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
+      for (const client of clients) {
+        if (client.url.startsWith(self.location.origin) && 'focus' in client) {
+          return client.navigate(targetUrl).then(() => client.focus()).catch(() => client.focus());
+        }
+      }
+      if (self.clients.openWindow) return self.clients.openWindow(targetUrl);
+    })
   );
 });

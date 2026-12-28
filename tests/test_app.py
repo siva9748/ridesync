@@ -695,7 +695,9 @@ class CarpoolPWATestSuite(unittest.TestCase):
         sw = client.get("/sw.js")
         self.assertEqual(sw.status_code, 200)
         self.assertEqual(sw.headers.get("service-worker-allowed"), "/")
-        self.assertIn("ridesync-shell-v17", sw.text)
+        self.assertIn("ridesync-shell-v18", sw.text)
+        self.assertIn("addEventListener('push'", sw.text)
+        self.assertIn("notificationclick", sw.text)
         self.assertIn("helpers.js", sw.text)
         self.assertIn("demo.js", sw.text)
 
@@ -1111,6 +1113,50 @@ class CarpoolPWATestSuite(unittest.TestCase):
             guest.post("/api/auth/login", json={"phone": "9444422222", "alias": "GuestFresh", "passcode": "1111"}).status_code,
             200,
         )
+
+    def test_web_push_subscription_lifecycle_and_vapid_keys(self) -> None:
+        from app import push
+
+        pub, priv = push.generate_vapid_keys()
+        self.assertTrue(len(pub) > 40 and len(priv) > 30)
+
+        a = TestClient(self.app)
+        b = TestClient(self.app)
+        self.assertEqual(a.post("/api/auth/login", json={"phone": "9333311111", "alias": "PushA", "passcode": "1234"}).status_code, 200)
+        self.assertEqual(b.post("/api/auth/login", json={"phone": "9333322222", "alias": "PushB", "passcode": "1234"}).status_code, 200)
+
+        # Public key endpoint works
+        pk = a.get("/api/push/public-key")
+        self.assertEqual(pk.status_code, 200)
+        self.assertIn("enabled", pk.json())
+
+        # Invalid http endpoint rejected
+        self.assertEqual(
+            a.post("/api/push/subscribe", json={"endpoint": "http://insecure.example/sub", "keys": {"p256dh": "a", "auth": "b"}}).status_code,
+            400,
+        )
+
+        # Valid subscription saved & reassigned cleanly on shared device
+        sub = {"endpoint": "https://fcm.googleapis.com/fcm/send/demo-endpoint-1", "keys": {"p256dh": "key_p256dh", "auth": "key_auth"}}
+        self.assertEqual(a.post("/api/push/subscribe", json=sub).status_code, 201)
+        self.assertEqual(b.post("/api/push/subscribe", json=sub).status_code, 201)
+        b_id = b.get("/api/me").json()["user"]["id"]
+        with self.db.connection() as conn:
+            rows = conn.execute("SELECT user_id FROM push_subscriptions WHERE endpoint = ?", (sub["endpoint"],)).fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["user_id"], b_id)
+
+        # DELETE /api/push/subscribe removes subscription
+        self.assertEqual(b.request("DELETE", "/api/push/subscribe", json={"endpoint": sub["endpoint"]}).status_code, 200)
+        with self.db.connection() as conn:
+            cnt = conn.execute("SELECT COUNT(*) FROM push_subscriptions").fetchone()[0]
+        self.assertEqual(cnt, 0)
+
+        # DELETE /api/me cascades subscriptions
+        self.assertEqual(a.post("/api/push/subscribe", json=sub).status_code, 201)
+        self.assertEqual(a.delete("/api/me").status_code, 200)
+        with self.db.connection() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM push_subscriptions").fetchone()[0], 0)
 
 
 if __name__ == "__main__":

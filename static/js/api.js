@@ -98,6 +98,13 @@ export const api = {
   getMyActivity: (limit = 25) => request('/api/me/activity', { params: { limit } }),
   getDataAudit: () => request('/api/me/data-audit'),
 
+  // Web Push (VAPID)
+  getPushPublicKey: () => request('/api/push/public-key'),
+  subscribePush: (subscription) =>
+    request('/api/push/subscribe', { method: 'POST', body: subscription }),
+  unsubscribePush: (endpoint) =>
+    request('/api/push/subscribe', { method: 'DELETE', body: { endpoint } }),
+
   // 2. Catalog & Pulse
   getCatalog: () => request('/api/catalog'),
   getPulse: () => request('/api/pulse'),

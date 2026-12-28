@@ -9,7 +9,7 @@ import urllib.parse
 from starlette.requests import Request
 from starlette.responses import JSONResponse, RedirectResponse, Response
 
-from .. import antispam, config, matching
+from .. import antispam, config, matching, push
 from ..database import (
     compute_ride_expires_at,
     compute_room_expires_at,
@@ -712,6 +712,15 @@ async def create_join_request(request: Request) -> JSONResponse:
         req_id,
         status="REQUEST_PENDING",
     )
+    spot_label = view.get("target_ride", {}).get("spot_short") or "your ride"
+    await push.send_push_async(
+        db,
+        [view["host_id"]],
+        "New seat request",
+        f"{user['alias']} wants to join your ride to {spot_label}.",
+        url="/?tab=radar",
+        tag=f"req-{req_id}",
+    )
     return JSONResponse({"request": view}, status_code=201)
 
 
@@ -805,6 +814,16 @@ async def post_request_dm(request: Request) -> JSONResponse:
             """,
             (msg_id, req_id, user["id"], user["alias"], cleaned, now_iso),
         )
+        other_user_id = row["requester_id"] if user["id"] == row["host_id"] else row["host_id"]
+
+    await push.send_push_async(
+        db,
+        [other_user_id],
+        f"DM from {user['alias']}",
+        cleaned,
+        url="/?tab=radar",
+        tag=f"dm-{req_id}",
+    )
 
     return JSONResponse(
         {
@@ -883,8 +902,17 @@ async def confirm_join_request(request: Request) -> JSONResponse:
                 ),
             )
         both_confirmed = host_conf and req_conf
+        other_user_id = row["requester_id"] if is_host else row["host_id"]
 
     if not both_confirmed:
+        await push.send_push_async(
+            db,
+            [other_user_id],
+            f"{user['alias']} confirmed!",
+            "Tap Confirm & Join to unlock the Ride Group.",
+            url="/?tab=radar",
+            tag=f"confirm-{req_id}",
+        )
         return JSONResponse(
             {
                 "ok": True,
@@ -936,6 +964,14 @@ async def respond_join_request(request: Request) -> JSONResponse:
             declined_alias = req_raw["requester_alias"]
         db.record_user_action(
             user["id"], "REQUEST_DECLINED", f"Declined request from {declined_alias}", req_id
+        )
+        await push.send_push_async(
+            db,
+            [req_raw["requester_id"]],
+            "Request declined",
+            "Your seat request was declined. Try another open ride.",
+            url="/?tab=browse",
+            tag=f"req-{req_id}",
         )
         return JSONResponse({"ok": True, "status": "DECLINED", "room_id": None})
 
@@ -1205,6 +1241,15 @@ async def _finalize_accept_request(request: Request, req_id: str, *, bypass_host
         room_id,
         status="IN_RIDE_ROOM",
         last_active_tab="room",
+    )
+    notify_target = req["requester_id"] if user["id"] == ride["creator_id"] else ride["creator_id"]
+    await push.send_push_async(
+        db,
+        [notify_target],
+        "Ride Group unlocked!",
+        f"{user['alias']} joined — phone numbers are now available in Group.",
+        url="/?tab=room",
+        tag=f"room-{room_id}",
     )
 
     return JSONResponse({"ok": True, "status": "ACCEPTED", "room_id": room_id})

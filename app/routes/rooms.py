@@ -9,7 +9,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-from .. import antispam, auth
+from .. import antispam, auth, push
 from ..database import generate_id, iso_now
 from .common import (
     VALID_ROLL_CALLS,
@@ -93,8 +93,23 @@ async def post_room_message(request: Request) -> JSONResponse:
             "is_system": False,
             "created_at": now_iso,
         }
+        other_members = [
+            r["user_id"]
+            for r in conn.execute(
+                "SELECT user_id FROM room_members WHERE room_id = ? AND user_id != ?",
+                (room_id, user["id"]),
+            ).fetchall()
+        ]
 
     await get_hub(request).broadcast(room_id, "chat_message", msg)
+    await push.send_push_async(
+        get_db(request),
+        other_members,
+        f"{user['alias']} · Ride Group",
+        cleaned_body,
+        url="/?tab=room",
+        tag=f"group-{room_id}",
+    )
     return JSONResponse({"message": msg}, status_code=201)
 
 
@@ -148,6 +163,13 @@ async def update_roll_call(request: Request) -> JSONResponse:
                 f"{user['alias']} reported a +{delay_minutes}m delay.",
                 room["expires_at"],
             )
+        other_members = [
+            r["user_id"]
+            for r in conn.execute(
+                "SELECT user_id FROM room_members WHERE room_id = ? AND user_id != ?",
+                (room_id, user["id"]),
+            ).fetchall()
+        ]
 
     hub = get_hub(request)
     await hub.broadcast(
@@ -163,6 +185,21 @@ async def update_roll_call(request: Request) -> JSONResponse:
     )
     if sys_msg:
         await hub.broadcast(room_id, "chat_message", sys_msg)
+
+    if roll_call in ("AT_PICKUP", "IN_CAB", "DELAYED"):
+        rc_body = {
+            "AT_PICKUP": f"{user['alias']} is at SSN Main Gate.",
+            "IN_CAB": f"{user['alias']} is in the cab.",
+            "DELAYED": f"{user['alias']} reported a +{delay_minutes}m delay.",
+        }[roll_call]
+        await push.send_push_async(
+            get_db(request),
+            other_members,
+            "Ride Group update",
+            rc_body,
+            url="/?tab=room",
+            tag=f"rc-{room_id}",
+        )
 
     status_map = {
         "HEADING": "IN_RIDE_ROOM",

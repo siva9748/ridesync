@@ -22,6 +22,7 @@ from . import antispam, auth, config
 from .database import Database
 from .realtime import RoomHub
 from .routes import auth as auth_routes
+from .routes import push as push_routes
 from .routes import rides as ride_routes
 from .routes import rooms as room_routes
 
@@ -146,6 +147,10 @@ def create_app(
         Route("/api/me/state", auth_routes.update_cloud_state, methods=["PATCH"]),
         Route("/api/me/activity", auth_routes.get_my_activity, methods=["GET"]),
         Route("/api/me/data-audit", auth_routes.data_audit, methods=["GET"]),
+        # Web Push (VAPID)
+        Route("/api/push/public-key", push_routes.push_public_key, methods=["GET"]),
+        Route("/api/push/subscribe", push_routes.subscribe_push, methods=["POST"]),
+        Route("/api/push/subscribe", push_routes.unsubscribe_push, methods=["DELETE"]),
         # Catalog & Pulse
         Route("/api/catalog", ride_routes.get_catalog, methods=["GET"]),
         Route("/api/pulse", ride_routes.get_pulse, methods=["GET"]),

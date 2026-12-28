@@ -42,6 +42,7 @@ const state = {
     ride_id: '',
     search: '',
   },
+  deepTab: null,
   publicRides: [],
   pulse: null,
   radar: {
@@ -187,6 +188,55 @@ function stopRadarPolling() {
   }
 }
 
+function urlBase64ToUint8Array(base64String) {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const raw = window.atob(base64);
+  const output = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i += 1) output[i] = raw.charCodeAt(i);
+  return output;
+}
+
+async function syncPushSubscription({ interactive = false } = {}) {
+  if (state.demoMode || state.offline || !state.user) return false;
+  if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
+    return false;
+  }
+  if (Notification.permission !== 'granted') return false;
+
+  const vapidKey = state.authConfig?.vapid_public_key || '';
+  if (!state.authConfig?.push_enabled || !vapidKey) return false;
+
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) {
+      sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(vapidKey),
+      });
+    }
+    await api.subscribePush(sub.toJSON());
+    return true;
+  } catch {
+    if (interactive) showToast('Could not enable background alerts on this device.', 'warn');
+    return false;
+  }
+}
+
+async function removePushSubscription() {
+  if (state.demoMode || !('serviceWorker' in navigator) || !('PushManager' in window)) return;
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    const sub = await reg.pushManager.getSubscription();
+    if (sub) {
+      const endpoint = sub.endpoint;
+      await api.unsubscribePush(endpoint).catch(() => {});
+      await sub.unsubscribe().catch(() => {});
+    }
+  } catch { /* ignore */ }
+}
+
 function updateNotifButton() {
   const btn = $('#btn-enable-notifs');
   if (!('Notification' in window) || Notification.permission !== 'default') {
@@ -239,14 +289,16 @@ async function bootstrap() {
   const authError = urlParams.get('auth_error');
   const deepSpot = urlParams.get('spot');
   const deepRide = urlParams.get('ride');
+  const deepTab = urlParams.get('tab');
   if (deepSpot) state.browseFilters.spot_code = deepSpot;
   if (deepRide) state.browseFilters.ride_id = deepRide;
+  if (deepTab && ['browse', 'post', 'radar', 'room'].includes(deepTab)) state.deepTab = deepTab;
   if (authError) {
     const banner = $('#auth-error-banner');
     banner.textContent = authError;
     banner.classList.remove('hidden');
   }
-  if (authError || deepSpot || deepRide) {
+  if (authError || deepSpot || deepRide || deepTab) {
     window.history.replaceState({}, '', '/');
   }
 
@@ -379,9 +431,11 @@ async function enterApp(user, offlineOnly = false) {
   renderAnnouncementBanner();
   if (!offlineOnly) {
     await refreshAllData();
-    // Restore cloud-saved tab when no deep link filter was specified
+    // Honor notification/deep-link tab first, otherwise restore cloud-saved tab
     const hasDeepFilter = Boolean(state.browseFilters.spot_code || state.browseFilters.ride_id);
-    const savedTab = user.last_active_tab;
+    const requestedTab = state.deepTab;
+    state.deepTab = null;
+    const savedTab = requestedTab || user.last_active_tab;
     if (!state.demoMode && !hasDeepFilter && savedTab && savedTab !== 'browse') {
       if (savedTab === 'room' && !state.room) {
         switchTab('browse', { syncCloud: false });
@@ -389,7 +443,10 @@ async function enterApp(user, offlineOnly = false) {
         switchTab(savedTab, { syncCloud: false });
       }
     }
-    if (!state.demoMode) startRadarPolling();
+    if (!state.demoMode) {
+      startRadarPolling();
+      syncPushSubscription({ interactive: false });
+    }
   }
 }
 
@@ -1384,6 +1441,7 @@ function bindGlobalEvents() {
   $('#btn-delete-account').addEventListener('click', async () => {
     if (!window.confirm('Delete your account, active rides, and ride groups permanently?')) return;
     try {
+      await removePushSubscription();
       await svc().deleteMe();
       if (!state.demoMode) localStorage.removeItem(STORAGE_KEYS.ROOM);
       state.room = null;
@@ -1393,19 +1451,25 @@ function bindGlobalEvents() {
     } catch (err) { showToast(err.message, 'error'); }
   });
   $('#btn-logout').addEventListener('click', async () => {
-    try { await svc().logout(); } catch { /* ignore */ }
+    try {
+      await removePushSubscription();
+      await svc().logout();
+    } catch { /* ignore */ }
     if (!state.demoMode) localStorage.removeItem(STORAGE_KEYS.ROOM);
     state.room = null;
     closeModal('modal-profile');
     showAuthGate(state.authConfig || { dev_auth_enabled: true });
   });
 
-  // Optional Browser Notification permission
+  // Optional Browser Notification permission + Web Push subscription
   $('#btn-enable-notifs').addEventListener('click', async () => {
     if (!('Notification' in window)) return;
     const res = await Notification.requestPermission();
     updateNotifButton();
-    if (res === 'granted') showToast('Alerts enabled');
+    if (res === 'granted') {
+      const ok = await syncPushSubscription({ interactive: true });
+      showToast(ok ? 'Background alerts enabled!' : 'Alerts enabled');
+    }
   });
 
   // Nav & delegated jumps/modals

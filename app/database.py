@@ -243,6 +243,15 @@ CREATE TABLE IF NOT EXISTS site_settings (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES anon_users(id) ON DELETE CASCADE,
+    endpoint TEXT UNIQUE NOT NULL,
+    p256dh TEXT NOT NULL,
+    auth TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
 INSERT OR IGNORE INTO campus_impact (id, rides_completed) VALUES (1, 0);
 
 CREATE INDEX IF NOT EXISTS idx_rides_status_vis ON rides(status, visibility, direction, spot_code);
@@ -258,6 +267,7 @@ CREATE INDEX IF NOT EXISTS idx_flags_target ON abuse_flags(target_user_id, creat
 CREATE INDEX IF NOT EXISTS idx_user_actions_user ON user_actions(user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_dm_messages_req ON dm_messages(request_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_reset_req_status ON passcode_reset_requests(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_push_subs_user ON push_subscriptions(user_id);
 """
 
 # Created separately so legacy DBs with duplicate rows do not abort startup.

@@ -106,6 +106,8 @@ def validate_alias(raw: str) -> str:
         raise ValueError("Alias must be 2–24 characters (letters, numbers, spaces, _, -, .).")
     if antispam.URL_PATTERN.search(cleaned):
         raise ValueError("Links are not allowed in aliases.")
+    if antispam.PHONE_PATTERN.search(cleaned) or antispam.EMAIL_PATTERN.search(cleaned):
+        raise ValueError("Phone numbers and emails are not allowed in aliases.")
     return cleaned
 
 

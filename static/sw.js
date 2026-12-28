@@ -3,7 +3,7 @@
  * remain accessible even with weak signal at SSN Main Gate.
  */
 
-const CACHE_NAME = 'ridesync-shell-v12';
+const CACHE_NAME = 'ridesync-shell-v15';
 const SHELL_ASSETS = [
   '/',
   '/manifest.webmanifest',
@@ -40,7 +40,8 @@ self.addEventListener('fetch', (event) => {
   if (url.pathname.startsWith('/auth/') || url.pathname.startsWith('/ws/') || url.pathname.startsWith('/r/')) return;
 
   if (url.pathname.startsWith('/api/')) {
-    const cacheableApi = url.pathname === '/api/catalog' || url.pathname === '/api/rooms/active';
+    // Only cache public catalog in SW; never cache /api/rooms/active (contains co-rider phones)
+    const cacheableApi = url.pathname === '/api/catalog';
     event.respondWith(
       fetch(request)
         .then((resp) => {
@@ -72,7 +73,7 @@ self.addEventListener('fetch', (event) => {
 
   if (request.mode === 'navigate' || url.pathname === '/') {
     event.respondWith(
-      fetch(request)
+      fetch(request, { cache: 'no-store' })
         .then((resp) => {
           if (resp.ok) {
             const copy = resp.clone();
@@ -85,9 +86,9 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Network-first for static JS/CSS so updates never mix new HTML with stale JS
+  // Network-first (bypassing HTTP cache) for static JS/CSS so normal browsers always stay fresh
   event.respondWith(
-    fetch(request)
+    fetch(request, { cache: 'no-store' })
       .then((resp) => {
         if (resp.ok) {
           const copy = resp.clone();
@@ -95,6 +96,6 @@ self.addEventListener('fetch', (event) => {
         }
         return resp;
       })
-      .catch(() => caches.match(request))
+      .catch(() => caches.match(request, { ignoreSearch: true }))
   );
 });

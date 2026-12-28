@@ -52,6 +52,7 @@ const state = {
     waitlist_rides: [],
   },
   lastSignalCount: 0,
+  radarInitialized: false,
   pollTimer: null,
   room: null,
   roomSocket: null,
@@ -138,17 +139,28 @@ async function copyText(text, okMsg = 'Copied') {
 /* ======================== SW, NOTIFICATIONS & POLLING ======================== */
 function initServiceWorkerAndNetwork() {
   if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {});
+    const hadController = Boolean(navigator.serviceWorker.controller);
+    let reloadedForSw = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!hadController || reloadedForSw) return;
+      reloadedForSw = true;
+      window.location.reload();
+    });
+    navigator.serviceWorker
+      .register('/sw.js', { scope: '/', updateViaCache: 'none' })
+      .then((reg) => reg.update().catch(() => {}))
+      .catch(() => {});
   }
   const syncOnline = () => {
     state.offline = !navigator.onLine;
     $('#offline-banner').classList.toggle('hidden', !state.offline);
-    if (!state.offline && state.user) refreshAllData();
+    if (!state.offline && state.user && !state.demoMode) refreshAllData();
   };
   window.addEventListener('online', syncOnline);
   window.addEventListener('offline', syncOnline);
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && state.user && !state.offline) {
+    const inApp = !$('#app-shell').classList.contains('hidden');
+    if (document.visibilityState === 'visible' && state.user && !state.demoMode && !state.offline && inApp) {
       loadMyRadar({ silent: true });
       startRadarPolling();
     } else {
@@ -185,17 +197,18 @@ function updateNotifButton() {
 }
 
 function maybeNotifyNewRadarSignal(newCount) {
-  if (newCount > state.lastSignalCount && state.lastSignalCount >= 0) {
+  if (state.radarInitialized && newCount > state.lastSignalCount) {
     if ('Notification' in window && Notification.permission === 'granted' && document.hidden) {
-      new Notification('RideSync Radar', {
-        body: 'New match or ride request waiting in your Radar.',
+      new Notification('RideSync', {
+        body: 'New ride request or update in My Rides.',
         icon: '/static/icons/icon-192.png',
       });
-    } else if (state.activeTab !== 'radar' && state.lastSignalCount > 0) {
-      showToast('New match or request in Radar');
+    } else if (state.activeTab !== 'radar') {
+      showToast('New request in My Rides');
     }
   }
   state.lastSignalCount = newCount;
+  state.radarInitialized = true;
 }
 
 function applyTheme(theme) {
@@ -209,8 +222,8 @@ function applyTheme(theme) {
 }
 
 function initTheme() {
-  let saved = 'light';
-  try { saved = localStorage.getItem(STORAGE_KEYS.THEME) || 'light'; } catch { /* ignore */ }
+  let saved = 'dark';
+  try { saved = localStorage.getItem(STORAGE_KEYS.THEME) || 'dark'; } catch { /* ignore */ }
   applyTheme(saved);
 }
 
@@ -331,6 +344,10 @@ async function enterDemoMode() {
 }
 
 function showGeoGate() {
+  if (state.demoMode) {
+    showToast('Campus location is simulated in Sandbox Mode');
+    return;
+  }
   stopRadarPolling();
   $('#auth-view').classList.add('hidden');
   $('#app-shell').classList.add('hidden');
@@ -863,7 +880,14 @@ function syncRoomSocket() {
       const pill = $('#ws-status-pill');
       if (!pill) return;
       pill.className = `ws-pill ${status}`;
-      pill.textContent = status === 'live' ? '● Live' : status === 'reconnecting' ? 'Reconnecting…' : 'Offline';
+      pill.textContent =
+        status === 'live'
+          ? '● Live'
+          : status === 'connecting'
+          ? 'Connecting…'
+          : status === 'reconnecting'
+          ? 'Reconnecting…'
+          : 'Offline';
     },
     onEvent: (evt) => handleRoomWsEvent(evt),
   });
@@ -911,7 +935,7 @@ function handleRoomWsEvent(evt) {
   } else if (type === 'member_joined' || type === 'group_merged' || type === 'member_left') {
     loadActiveRoom();
   } else if (type === 'room_completed') {
-    showToast('Trip started — room closed');
+    showToast('Trip started — group closed');
     state.room = null;
     localStorage.removeItem(STORAGE_KEYS.ROOM);
     disconnectRoomSocket();
@@ -1076,6 +1100,9 @@ function closeDmModal() {
 
 async function openDmModal(reqId) {
   state.activeDm.reqId = reqId;
+  $('#dm-title').textContent = 'Loading DM…';
+  $('#dm-confirm-status').textContent = 'Loading…';
+  $('#dm-messages').innerHTML = '<div class="chat-msg system">Loading conversation…</div>';
   openModal('modal-dm');
   await refreshDm();
   stopDmPolling();
@@ -1111,13 +1138,23 @@ function renderDm(data) {
   const otherAlias = data.my_role === 'HOST' ? req.requester_alias : req.host_alias;
   $('#dm-title').textContent = `DM with ${otherAlias || 'Rider'} · ${req.target_ride?.spot_short || ''}`;
 
+  const isPending = req.status === 'PENDING';
   const myLabel = data.my_confirmed ? 'You: Confirmed ✓' : 'You: Not confirmed';
   const otherLabel = data.other_confirmed ? `${otherAlias}: Confirmed ✓` : `${otherAlias}: Waiting…`;
-  $('#dm-confirm-status').textContent = `${myLabel}  ·  ${otherLabel}`;
+  $('#dm-confirm-status').textContent = isPending
+    ? `${myLabel}  ·  ${otherLabel}`
+    : `Closed (${req.status})`;
 
   const confirmBtn = $('#btn-dm-confirm');
-  confirmBtn.disabled = Boolean(data.my_confirmed || req.status !== 'PENDING');
-  confirmBtn.textContent = data.my_confirmed ? 'Confirmed ✓ (Waiting…)' : 'Confirm & Join';
+  confirmBtn.disabled = Boolean(data.my_confirmed || !isPending);
+  confirmBtn.textContent = !isPending
+    ? 'Closed'
+    : data.my_confirmed
+    ? 'Confirmed ✓ (Waiting…)'
+    : 'Confirm & Join';
+  $('#btn-dm-decline').disabled = !isPending;
+  $('#dm-input').disabled = !isPending;
+  $$('[data-dm-quick]').forEach((c) => { c.disabled = !isPending; });
 
   const box = $('#dm-messages');
   const msgs = data.messages || [];
@@ -1194,7 +1231,9 @@ function bindGlobalEvents() {
       errBox.classList.remove('hidden');
       return;
     }
-    const digits = rawPhone.replace(/[\s\-().+]/g, '').replace(/^91(?=\d{10}$)/, '').replace(/^0(?=\d{10}$)/, '');
+    let digits = rawPhone.replace(/[\s\-().+]/g, '');
+    if (digits.startsWith('91') && digits.length === 12) digits = digits.slice(2);
+    else if (digits.startsWith('0') && digits.length === 11) digits = digits.slice(1);
     if (!INDIAN_MOBILE_RE.test(digits)) {
       errBox.textContent = 'Enter a valid 10-digit Indian mobile number.';
       errBox.classList.remove('hidden');
@@ -1343,7 +1382,7 @@ function bindGlobalEvents() {
     } catch (err) { showToast(err.message, 'error'); }
   });
   $('#btn-delete-account').addEventListener('click', async () => {
-    if (!window.confirm('Delete your account, active rides, and room memberships permanently?')) return;
+    if (!window.confirm('Delete your account, active rides, and ride groups permanently?')) return;
     try {
       await svc().deleteMe();
       if (!state.demoMode) localStorage.removeItem(STORAGE_KEYS.ROOM);
@@ -1384,7 +1423,7 @@ function bindGlobalEvents() {
     }
     const closeBtn = e.target.closest('[data-close-modal]');
     if (closeBtn) { closeModal(closeBtn.dataset.closeModal); return; }
-    if (e.target.classList.contains('modal-backdrop')) e.target.classList.add('hidden');
+    if (e.target.classList.contains('modal-backdrop') && e.target.id) closeModal(e.target.id);
   });
 
   // Tab 1 Search & Pulse
@@ -1611,8 +1650,8 @@ function bindGlobalEvents() {
     e.preventDefault();
     if (!state.room) return;
     try {
-      await svc().updateCabPlate(state.room.id, $('#cab-plate-input').value.trim());
-      state.room.cab_plate = $('#cab-plate-input').value.trim();
+      const res = await svc().updateCabPlate(state.room.id, $('#cab-plate-input').value.trim());
+      state.room.cab_plate = res?.cab_plate ?? $('#cab-plate-input').value.trim();
       renderSafetyBox();
       if (!state.demoMode) cacheCurrentRoom();
       showToast('Saved');

@@ -13,6 +13,9 @@ from datetime import timedelta
 from pathlib import Path
 
 from starlette.applications import Starlette
+from starlette.middleware import Middleware
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.routing import Route
@@ -235,14 +238,13 @@ async def admin_reset_temp_pin(request: Request) -> JSONResponse:
         if not req:
             return JSONResponse({"error": "Reset request not found"}, status_code=404)
         conn.execute(
-            "UPDATE anon_users SET passcode_hash = ? WHERE phone_hmac = ?",
+            "UPDATE anon_users SET passcode_hash = ?, failed_pin_attempts = 0, pin_locked_until = NULL WHERE phone_hmac = ?",
             (pin_hash, req["phone_hmac"]),
         )
         conn.execute(
             "UPDATE passcode_reset_requests SET status = 'RESOLVED', resolved_at = ? WHERE id = ?",
             (now_iso, reset_id),
         )
-    auth._clear_passcode_failures(req["phone_hmac"])
     return JSONResponse({"ok": True, "temp_pin": temp_pin, "phone_number": req["phone_number"]})
 
 
@@ -255,14 +257,13 @@ async def admin_reset_clear_pin(request: Request) -> JSONResponse:
         if not req:
             return JSONResponse({"error": "Reset request not found"}, status_code=404)
         conn.execute(
-            "UPDATE anon_users SET passcode_hash = NULL WHERE phone_hmac = ?",
+            "UPDATE anon_users SET passcode_hash = NULL, failed_pin_attempts = 0, pin_locked_until = NULL WHERE phone_hmac = ?",
             (req["phone_hmac"],),
         )
         conn.execute(
             "UPDATE passcode_reset_requests SET status = 'RESOLVED', resolved_at = ? WHERE id = ?",
             (now_iso, reset_id),
         )
-    auth._clear_passcode_failures(req["phone_hmac"])
     return JSONResponse({"ok": True})
 
 
@@ -304,6 +305,26 @@ async def admin_backup(request: Request) -> Response:
     )
 
 
+class AdminSecurityMiddleware(BaseHTTPMiddleware):
+    """Block cross-site CSRF & DNS rebinding on the localhost-only Admin Panel."""
+
+    async def dispatch(self, request: Request, call_next) -> Response:
+        if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+            origin = (request.headers.get("origin") or "").rstrip("/").lower()
+            if origin and not (
+                origin.startswith("http://127.0.0.1") or origin.startswith("http://localhost")
+            ):
+                return JSONResponse({"error": "Untrusted origin."}, status_code=403)
+            # Require custom header when Origin is present (blocks simple cross-site form/fetch CSRF)
+            if origin and request.headers.get("x-admin-ui") != "1":
+                return JSONResponse({"error": "Missing admin header."}, status_code=403)
+        resp = await call_next(request)
+        resp.headers.setdefault("X-Frame-Options", "DENY")
+        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+        resp.headers.setdefault("Referrer-Policy", "no-referrer")
+        return resp
+
+
 def create_admin_app(db_path: Path | str | None = None) -> Starlette:
     db = Database(db_path)
     routes = [
@@ -321,7 +342,14 @@ def create_admin_app(db_path: Path | str | None = None) -> Starlette:
         Route("/admin/api/purge", admin_purge, methods=["POST"]),
         Route("/admin/api/backup", admin_backup, methods=["GET"]),
     ]
-    app = Starlette(debug=False, routes=routes)
+    app = Starlette(
+        debug=False,
+        routes=routes,
+        middleware=[
+            Middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"]),
+            Middleware(AdminSecurityMiddleware),
+        ],
+    )
     app.state.db = db
     return app
 
@@ -413,9 +441,10 @@ ADMIN_HTML = """<!DOCTYPE html>
 </div>
 
 <script>
-const esc = (s) => String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+const esc = (s) => String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 async function api(url, opts={}) {
-  const r = await fetch(url, opts);
+  const headers = Object.assign({'X-Admin-UI': '1'}, opts.headers || {});
+  const r = await fetch(url, Object.assign({}, opts, { headers }));
   return r.json();
 }
 async function loadAll() {

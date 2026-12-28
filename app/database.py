@@ -79,6 +79,8 @@ CREATE TABLE IF NOT EXISTS anon_users (
     phone_number TEXT,
     phone_hmac TEXT,
     passcode_hash TEXT,
+    failed_pin_attempts INTEGER NOT NULL DEFAULT 0,
+    pin_locked_until TEXT,
     current_status TEXT NOT NULL DEFAULT 'IDLE',
     last_active_tab TEXT NOT NULL DEFAULT 'browse',
     last_seen_at TEXT,
@@ -279,6 +281,8 @@ _MIGRATION_COLUMNS = {
         ("phone_number", "TEXT"),
         ("phone_hmac", "TEXT"),
         ("passcode_hash", "TEXT"),
+        ("failed_pin_attempts", "INTEGER NOT NULL DEFAULT 0"),
+        ("pin_locked_until", "TEXT"),
         ("current_status", "TEXT NOT NULL DEFAULT 'IDLE'"),
         ("last_active_tab", "TEXT NOT NULL DEFAULT 'browse'"),
         ("last_seen_at", "TEXT"),
@@ -411,37 +415,46 @@ class Database:
     def _init_schema(self) -> None:
         with self.connection() as conn:
             conn.executescript(SCHEMA_SQL)
-            self._migrate(conn)
+            self._migrate_columns(conn)
+        # Table rebuilds run on an autocommit connection so PRAGMA foreign_keys = OFF takes effect.
+        self._rebuild_legacy_tables_if_needed()
+        with self.connection() as conn:
             for stmt in UNIQUE_INDEXES_SQL:
                 try:
                     conn.execute(stmt)
                 except sqlite3.IntegrityError:
-                    # Legacy duplicates: purge/cleanup will converge; app-level checks still apply.
+                    # Legacy duplicates: app-level checks still apply.
                     pass
 
     @staticmethod
-    def _migrate(conn: sqlite3.Connection) -> None:
+    def _migrate_columns(conn: sqlite3.Connection) -> None:
         for table, columns in _MIGRATION_COLUMNS.items():
             existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
             for name, decl in columns:
                 if name not in existing:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
 
+    def _rebuild_legacy_tables_if_needed(self) -> None:
         # Rebuild legacy tables that still carry removed NOT NULL columns (`rides.mode`, `ride_rooms.direction`)
         # or older `preferred_app` CHECK constraints missing `'TAXI'`, or the old 24h TTL CHECK.
-        ride_cols = {row["name"] for row in conn.execute("PRAGMA table_info(rides)")}
-        room_cols = {row["name"] for row in conn.execute("PRAGMA table_info(ride_rooms)")}
-        rides_ddl_row = conn.execute(
-            "SELECT sql FROM sqlite_master WHERE type='table' AND name='rides'"
-        ).fetchone()
-        rides_ddl = rides_ddl_row["sql"] if rides_ddl_row and rides_ddl_row["sql"] else ""
-        needs_rides_rebuild = (
-            ("mode" in ride_cols)
-            or ("'TAXI'" not in rides_ddl)
-            or ("<= 1.00069444" in rides_ddl)
-        )
-        if needs_rides_rebuild or "direction" in room_cols:
+        conn = sqlite3.connect(str(self.db_path), timeout=15.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            ride_cols = {row["name"] for row in conn.execute("PRAGMA table_info(rides)")}
+            room_cols = {row["name"] for row in conn.execute("PRAGMA table_info(ride_rooms)")}
+            rides_ddl_row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='rides'"
+            ).fetchone()
+            rides_ddl = rides_ddl_row["sql"] if rides_ddl_row and rides_ddl_row["sql"] else ""
+            needs_rides_rebuild = (
+                ("mode" in ride_cols)
+                or ("'TAXI'" not in rides_ddl)
+                or (f"{_RIDE_TTL_JD:.8f}" not in rides_ddl)
+            )
+            if not (needs_rides_rebuild or "direction" in room_cols):
+                return
             conn.execute("PRAGMA foreign_keys = OFF;")
+            conn.execute("BEGIN IMMEDIATE;")
             try:
                 if needs_rides_rebuild:
                     conn.execute(
@@ -488,7 +501,7 @@ class Database:
                         SELECT
                             id, creator_id, visibility, 'FROM_CAMPUS', spot_code, custom_spot_label, corridor,
                             allow_enroute, COALESCE(NULLIF(pickup_zone, ''), 'SSN_MAIN_GATE'),
-                            COALESCE(NULLIF(preferred_app, ''), 'ANY'), party_size, total_seats, seats_taken,
+                            COALESCE(NULLIF(preferred_app, ''), 'TAXI'), party_size, total_seats, seats_taken,
                             gender_pref, luggage_size, timing_flex, is_sprint_now, round_trip_return, note,
                             window_start, window_end, status, room_id, last_heartbeat_at, created_at, expires_at
                         FROM rides
@@ -509,7 +522,7 @@ class Database:
                             spot_code TEXT NOT NULL,
                             custom_spot_label TEXT,
                             pickup_zone TEXT NOT NULL DEFAULT 'SSN_MAIN_GATE',
-                            preferred_app TEXT NOT NULL DEFAULT 'ANY',
+                            preferred_app TEXT NOT NULL DEFAULT 'TAXI',
                             handshake_code TEXT NOT NULL,
                             handshake_color TEXT NOT NULL,
                             cab_plate TEXT NOT NULL DEFAULT '',
@@ -528,7 +541,7 @@ class Database:
                         SELECT
                             id, primary_ride_id, spot_code, custom_spot_label,
                             COALESCE(NULLIF(pickup_zone, ''), 'SSN_MAIN_GATE'),
-                            COALESCE(NULLIF(preferred_app, ''), 'ANY'),
+                            COALESCE(NULLIF(preferred_app, ''), 'TAXI'),
                             handshake_code, handshake_color, cab_plate, status, created_at, expires_at
                         FROM ride_rooms
                         """
@@ -536,8 +549,14 @@ class Database:
                     conn.execute("DROP TABLE ride_rooms")
                     conn.execute("ALTER TABLE ride_rooms_new RENAME TO ride_rooms")
                     conn.execute("CREATE INDEX IF NOT EXISTS idx_rooms_expires ON ride_rooms(expires_at)")
+                conn.execute("COMMIT;")
+            except BaseException:
+                conn.execute("ROLLBACK;")
+                raise
             finally:
                 conn.execute("PRAGMA foreign_keys = ON;")
+        finally:
+            conn.close()
 
     def get_setting(self, key: str, default: str = "") -> str:
         with self.connection() as conn:
@@ -751,6 +770,22 @@ class Database:
             actions = conn.execute(
                 "DELETE FROM user_actions WHERE julianday(created_at) < julianday(?)", (action_cutoff,)
             ).rowcount
+            dm_cutoff = (now - timedelta(hours=config.POST_TRIP_PURGE_HOURS)).isoformat()
+            conn.execute(
+                """
+                DELETE FROM dm_messages
+                WHERE julianday(created_at) < julianday(?)
+                  AND request_id IN (SELECT id FROM join_requests WHERE status != 'PENDING')
+                """,
+                (dm_cutoff,),
+            )
+            conn.execute(
+                """
+                DELETE FROM passcode_reset_requests
+                WHERE status != 'PENDING' AND julianday(COALESCE(resolved_at, created_at)) < julianday(?)
+                """,
+                (flag_cutoff,),
+            )
             # Data minimisation: wipe stale anti-spam markers (strike counters are kept).
             conn.execute(
                 """

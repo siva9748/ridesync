@@ -18,7 +18,7 @@ from starlette.responses import FileResponse, JSONResponse, Response
 from starlette.routing import Mount, Route, WebSocketRoute
 from starlette.staticfiles import StaticFiles
 
-from . import antispam, config
+from . import antispam, auth, config
 from .database import Database
 from .realtime import RoomHub
 from .routes import auth as auth_routes
@@ -38,10 +38,15 @@ CSP_POLICY = (
 
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next) -> Response:
+        if request.method in ("POST", "PUT", "PATCH", "DELETE") and not auth.is_trusted_origin(request):
+            return JSONResponse({"error": "Untrusted request origin."}, status_code=403)
         response = await call_next(request)
         response.headers.setdefault("Content-Security-Policy", CSP_POLICY)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("Referrer-Policy", "no-referrer")
+        path = request.url.path
+        if path.startswith("/static/js/") or path.startswith("/static/css/"):
+            response.headers["Cache-Control"] = "no-cache, must-revalidate"
         return response
 
 

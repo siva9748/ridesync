@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 from typing import Any
+import urllib.parse
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse, RedirectResponse, Response
@@ -115,7 +116,9 @@ async def share_ride_redirect(request: Request) -> Response:
             (ride_id,),
         ).fetchone()
     if row:
-        return RedirectResponse(url=f"/?spot={row['spot_code']}&ride={ride_id}", status_code=302)
+        spot_q = urllib.parse.quote(str(row["spot_code"]), safe="")
+        ride_q = urllib.parse.quote(str(ride_id), safe="")
+        return RedirectResponse(url=f"/?spot={spot_q}&ride={ride_q}", status_code=302)
     return RedirectResponse(url="/", status_code=302)
 
 
@@ -192,13 +195,17 @@ async def create_ride(request: Request) -> JSONResponse:
     is_sprint_now = bool(body.get("is_sprint_now", False))
 
     note = str(body.get("note") or "").strip()[:140]
-    if note and antispam.URL_PATTERN.search(note):
-        return json_error("External links are not allowed in ride notes.", 400)
+    if note and (antispam.URL_PATTERN.search(note) or antispam.PHONE_PATTERN.search(note) or antispam.EMAIL_PATTERN.search(note)):
+        return json_error("Links, emails, and phone numbers are not allowed in ride notes.", 400)
 
     raw_rt = body.get("round_trip_return")
     round_trip_return = str(raw_rt).strip()[:40] if raw_rt else None
-    if round_trip_return and antispam.URL_PATTERN.search(round_trip_return):
-        return json_error("External links are not allowed in round-trip time.", 400)
+    if round_trip_return and (
+        antispam.URL_PATTERN.search(round_trip_return)
+        or antispam.PHONE_PATTERN.search(round_trip_return)
+        or antispam.EMAIL_PATTERN.search(round_trip_return)
+    ):
+        return json_error("Links, emails, and phone numbers are not allowed in round-trip time.", 400)
 
     now = utcnow()
     max_horizon = now + timedelta(days=30)
@@ -771,13 +778,12 @@ async def post_request_dm(request: Request) -> JSONResponse:
         return json_err
 
     req_id = request.path_params["req_id"]
-    cleaned = antispam.validate_chat_message(user["id"], str(body.get("body") or ""))
     now_iso = iso_now()
 
     with db.connection() as conn:
         row = conn.execute(
             """
-            SELECT jr.id, jr.requester_id, jr.status, r.creator_id AS host_id
+            SELECT jr.id, jr.requester_id, jr.status, r.creator_id AS host_id, r.status AS ride_status, r.expires_at AS ride_expires
             FROM join_requests jr JOIN rides r ON r.id = jr.ride_id
             WHERE jr.id = ?
             """,
@@ -787,9 +793,10 @@ async def post_request_dm(request: Request) -> JSONResponse:
             return json_error("Request not found.", 404)
         if user["id"] not in (row["host_id"], row["requester_id"]):
             return json_error("Access denied.", 403)
-        if row["status"] != "PENDING":
+        if row["status"] != "PENDING" or row["ride_status"] != "ACTIVE" or row["ride_expires"] <= now_iso:
             return json_error("This negotiation DM is closed.", 409)
 
+        cleaned = antispam.validate_chat_message(user["id"], str(body.get("body") or ""))
         msg_id = generate_id("dm")
         conn.execute(
             """
@@ -827,6 +834,7 @@ async def confirm_join_request(request: Request) -> JSONResponse:
 
     req_id = request.path_params["req_id"]
     db = get_db(request)
+    antispam.ensure_not_in_account_cooldown(user, db)
     now_iso = iso_now()
 
     both_confirmed = False
@@ -834,9 +842,10 @@ async def confirm_join_request(request: Request) -> JSONResponse:
     req_conf = False
 
     with db.connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
             """
-            SELECT jr.*, r.creator_id AS host_id
+            SELECT jr.*, r.creator_id AS host_id, r.status AS ride_status, r.expires_at AS ride_expires
             FROM join_requests jr JOIN rides r ON r.id = jr.ride_id
             WHERE jr.id = ?
             """,
@@ -848,6 +857,8 @@ async def confirm_join_request(request: Request) -> JSONResponse:
             return json_error("Access denied.", 403)
         if row["status"] != "PENDING":
             return json_error("This request is already processed.", 409)
+        if row["ride_status"] != "ACTIVE" or row["ride_expires"] <= now_iso:
+            return json_error("This ride is no longer accepting seats.", 409)
 
         is_host = user["id"] == row["host_id"]
         host_conf = True if is_host else bool(row["host_confirmed"])
@@ -922,10 +933,10 @@ async def respond_join_request(request: Request) -> JSONResponse:
             if req_raw["status"] != "PENDING":
                 return json_error("This request has already been processed.", 409)
             conn.execute("UPDATE join_requests SET status = 'DECLINED' WHERE id = ?", (req_id,))
-            conn.commit()
-            db.record_user_action(
-                user["id"], "REQUEST_DECLINED", f"Declined request from {req_raw['requester_alias']}", req_id
-            )
+            declined_alias = req_raw["requester_alias"]
+        db.record_user_action(
+            user["id"], "REQUEST_DECLINED", f"Declined request from {declined_alias}", req_id
+        )
         return JSONResponse({"ok": True, "status": "DECLINED", "room_id": None})
 
     return await _finalize_accept_request(request, req_id, bypass_host_check=False)
@@ -944,6 +955,7 @@ async def _finalize_accept_request(request: Request, req_id: str, *, bypass_host
     ws_sys_msg: tuple[str, dict[str, Any]] | None = None
 
     with db.connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         req_raw = conn.execute(
             """
             SELECT jr.*, u.alias AS requester_alias
@@ -1161,7 +1173,7 @@ async def _finalize_accept_request(request: Request, req_id: str, *, bypass_host
                 {"room_id": room_id, "merged_from_ride_id": merged_from_ride, "total_riders": total_riders},
             )
         else:
-            sys_body = f"{req['requester_alias']} joined the ride room."
+            sys_body = f"{req['requester_alias']} joined the ride group."
             ws_event = (
                 room_id,
                 "member_joined",

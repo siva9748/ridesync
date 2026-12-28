@@ -53,6 +53,23 @@ _PBKDF2_ITERS = 200_000
 
 _passcode_failures: dict[str, deque[float]] = defaultdict(deque)
 _passcode_lock = threading.Lock()
+_auth_ip_buckets: dict[str, deque[float]] = defaultdict(deque)
+_auth_ip_lock = threading.Lock()
+
+
+def check_auth_endpoint_rate_limit(key: str, max_hits: int = 12, window_seconds: float = 600.0) -> None:
+    """Rate-limit unauthenticated auth endpoints (check-phone, forgot-request, forgot-reset)."""
+    now = time.monotonic()
+    with _auth_ip_lock:
+        bucket = _auth_ip_buckets[key]
+        while bucket and (now - bucket[0]) >= window_seconds:
+            bucket.popleft()
+        if len(bucket) >= max_hits:
+            raise AuthError("Too many requests. Please wait a few minutes and try again.", status_code=429)
+        bucket.append(now)
+        if len(_auth_ip_buckets) > 2000:
+            for k in [kk for kk, v in _auth_ip_buckets.items() if not v or now - v[-1] >= window_seconds]:
+                _auth_ip_buckets.pop(k, None)
 
 _session_signer = URLSafeTimedSerializer(config.SESSION_SECRET, salt="ridesync-session-v1")
 _oauth_signer = URLSafeTimedSerializer(config.SESSION_SECRET, salt="ridesync-oauth-v1")
@@ -459,6 +476,8 @@ def reset_passcode_rate_limits() -> None:
     """Helper for automated tests."""
     with _passcode_lock:
         _passcode_failures.clear()
+    with _auth_ip_lock:
+        _auth_ip_buckets.clear()
 
 
 def check_phone_status(db: Database, phone: str) -> dict:
@@ -498,13 +517,25 @@ def request_passcode_reset(db: Database, phone: str, note: str = "") -> dict:
 
 
 def self_reset_account_by_phone(db: Database, phone: str) -> list[str]:
-    """Wipe a forgotten account's data so the user can re-register with a fresh 4-digit passcode."""
+    """Wipe a forgotten account's data so the user can re-register with a fresh 4-digit passcode.
+
+    Blocks self-reset if the account is currently in an active anti-spam cooldown so
+    penalized accounts cannot evade cooldowns by wiping and re-registering.
+    """
     _, phone_hmac = normalize_indian_phone(phone)
-    _clear_passcode_failures(phone_hmac)
     with db.connection() as conn:
-        row = conn.execute("SELECT id FROM anon_users WHERE phone_hmac = ?", (phone_hmac,)).fetchone()
+        row = conn.execute(
+            "SELECT id, cooldown_until FROM anon_users WHERE phone_hmac = ?", (phone_hmac,)
+        ).fetchone()
     if not row:
         return []
+    cd = parse_iso(row["cooldown_until"])
+    if cd and cd > utcnow():
+        raise AuthError(
+            "This account is in an active anti-spam cooldown and cannot self-reset. Contact Admin.",
+            status_code=429,
+        )
+    _clear_passcode_failures(phone_hmac)
     return db.delete_user_account(row["id"])
 
 
@@ -564,13 +595,33 @@ def resolve_snuc_regex_login(
             stored_pin_hash = existing["passcode_hash"]
             new_pin_hash = stored_pin_hash
             if stored_pin_hash:
-                _check_passcode_lockout(phone_hmac)
+                # SQLite-backed lockout check (survives restarts & syncs across admin process)
+                locked_until = parse_iso(existing["pin_locked_until"])
+                now_dt = utcnow()
+                if locked_until and locked_until > now_dt:
+                    raise AuthError(
+                        f"Too many wrong passcodes. Try again in {config.PASSCODE_LOCKOUT_MINUTES} minutes or reset your passcode.",
+                        status_code=429,
+                    )
                 if not raw_pin:
                     raise AuthError("Enter your 4-digit passcode.", status_code=401)
                 if not verify_passcode(raw_pin, stored_pin_hash):
-                    _record_passcode_failure(phone_hmac)
+                    attempts = int(existing["failed_pin_attempts"] or 0) + 1
+                    new_lock = (
+                        (now_dt + timedelta(minutes=config.PASSCODE_LOCKOUT_MINUTES)).isoformat()
+                        if attempts >= config.PASSCODE_MAX_ATTEMPTS
+                        else None
+                    )
+                    conn.execute(
+                        "UPDATE anon_users SET failed_pin_attempts = ?, pin_locked_until = ? WHERE id = ?",
+                        (0 if new_lock else attempts, new_lock, existing["id"]),
+                    )
+                    conn.commit()
                     raise AuthError("Incorrect 4-digit passcode.", status_code=401)
-                _clear_passcode_failures(phone_hmac)
+                conn.execute(
+                    "UPDATE anon_users SET failed_pin_attempts = 0, pin_locked_until = NULL WHERE id = ?",
+                    (existing["id"],),
+                )
             elif raw_pin:
                 new_pin_hash = hash_passcode(raw_pin)
 

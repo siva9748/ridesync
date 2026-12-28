@@ -176,7 +176,15 @@ export const demoApi = {
 
   deleteRide: async (rideId) => {
     const r = store.rides.find((x) => x.id === rideId);
-    if (r) r.status = 'CANCELLED';
+    if (r) {
+      r.status = 'CANCELLED';
+      store.requests.forEach((q) => {
+        if (q.ride_id === rideId && q.status === 'PENDING') q.status = 'CANCELLED';
+      });
+      if (store.room && store.room.primary_ride_id === rideId) {
+        store.room.status = 'CLOSED';
+      }
+    }
     return { ok: true, graceful: true, message: 'Ride cancelled.' };
   },
 
@@ -340,13 +348,26 @@ export const demoApi = {
             id: makeId('msg'),
             sender_id: requester.id,
             sender_alias: requester.alias,
-            body: `${requester.alias} joined the ride room.`,
+            body: `${requester.alias} joined the ride group.`,
             is_system: true,
             created_at: nowIso(0),
           },
         ],
       };
       ride.room_id = store.room.id;
+    } else if (!store.room.members.some((m) => m.user_id === requester.id)) {
+      store.room.members.push({
+        user_id: requester.id,
+        alias: requester.alias,
+        campus: requester.campus,
+        phone_number: requester.phone_number,
+        role: 'MEMBER',
+        party_size: req.requester_party_size,
+        roll_call: 'HEADING',
+        delay_minutes: 0,
+        checked_in: false,
+      });
+      store.room.total_riders = ride.seats_taken;
     }
     return { ok: true, status: 'ACCEPTED', room_id: store.room.id };
   },
@@ -423,14 +444,24 @@ export const demoApi = {
   },
 
   completeRoom: async () => {
-    if (store.room) store.room.status = 'COMPLETED';
+    if (store.room) {
+      store.room.status = 'COMPLETED';
+      const r = store.rides.find((x) => x.id === store.room.primary_ride_id);
+      if (r) r.status = 'COMPLETED';
+    }
     store.completedCount += 1;
     return { ok: true, status: 'COMPLETED' };
   },
 
   leaveRoom: async () => {
     if (store.room) {
+      const leaving = store.room.members.find((m) => m.user_id === store.activeUserId);
       store.room.members = store.room.members.filter((m) => m.user_id !== store.activeUserId);
+      const r = store.rides.find((x) => x.id === store.room.primary_ride_id);
+      if (r && leaving) {
+        r.seats_taken = Math.max(0, r.seats_taken - (leaving.party_size || 1));
+        r.status = store.room.members.length ? 'ACTIVE' : 'CANCELLED';
+      }
       if (!store.room.members.length) store.room.status = 'CLOSED';
     }
     return { ok: true };

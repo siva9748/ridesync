@@ -45,6 +45,14 @@ async def auth_config(request: Request) -> JSONResponse:
     )
 
 
+def _client_key(request: Request, prefix: str) -> str:
+    ip = (
+        request.headers.get("x-real-ip")
+        or (request.client.host if request.client else "local")
+    )
+    return f"{prefix}:{ip}"
+
+
 async def check_phone(request: Request) -> JSONResponse:
     """Smart login step 1: check if phone is already registered."""
     body, err = await read_json(request)
@@ -52,6 +60,7 @@ async def check_phone(request: Request) -> JSONResponse:
         return err
     raw_phone = str(body.get("phone") or "").strip()
     try:
+        auth.check_auth_endpoint_rate_limit(_client_key(request, "chk"), max_hits=25, window_seconds=600.0)
         info = auth.check_phone_status(get_db(request), raw_phone)
     except auth.AuthError as exc:
         return json_error(str(exc), exc.status_code)
@@ -66,6 +75,7 @@ async def forgot_passcode_request(request: Request) -> JSONResponse:
     raw_phone = str(body.get("phone") or "").strip()
     note = str(body.get("note") or "").strip()
     try:
+        auth.check_auth_endpoint_rate_limit(_client_key(request, "fgr"), max_hits=5, window_seconds=600.0)
         res = auth.request_passcode_reset(get_db(request), raw_phone, note=note)
     except auth.AuthError as exc:
         return json_error(str(exc), exc.status_code)
@@ -79,6 +89,7 @@ async def forgot_passcode_self_reset(request: Request) -> JSONResponse:
         return err
     raw_phone = str(body.get("phone") or "").strip()
     try:
+        auth.check_auth_endpoint_rate_limit(_client_key(request, "fgs"), max_hits=5, window_seconds=600.0)
         affected_rooms = auth.self_reset_account_by_phone(get_db(request), raw_phone)
     except auth.AuthError as exc:
         return json_error(str(exc), exc.status_code)

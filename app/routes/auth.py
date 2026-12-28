@@ -24,7 +24,7 @@ async def auth_config(request: Request) -> JSONResponse:
     return JSONResponse(
         {
             "regex_login_enabled": True,
-            "snuc_email_hint": "name<8-digits>@snuchennai.edu.in",
+            "snuc_email_hint": "Official SNUC college mail",
             "microsoft_auth_configured": config.MICROSOFT_AUTH_CONFIGURED,
             "dev_auth_enabled": config.ENABLE_DEV_AUTH,
             "allowed_domains": list(config.ALLOWED_DOMAINS),

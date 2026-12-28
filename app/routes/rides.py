@@ -135,7 +135,7 @@ async def create_ride(request: Request) -> JSONResponse:
     if json_err:
         return json_err
 
-    visibility = str(body.get("visibility") or "PRIVATE_BEACON").strip().upper()
+    visibility = str(body.get("visibility") or "PUBLIC_BOARD").strip().upper()
     if visibility not in VALID_VISIBILITIES:
         return json_error("Invalid visibility. Choose PRIVATE_BEACON or PUBLIC_BOARD.", 400)
 
@@ -144,7 +144,7 @@ async def create_ride(request: Request) -> JSONResponse:
     if raw_dir is not None and str(raw_dir).strip().upper() != "FROM_CAMPUS":
         return json_error("Only trips leaving SSN/SNUC campus are supported.", 400)
 
-    raw_custom = str(body.get("custom_destination") or "").strip()
+    raw_custom = str(body.get("destination") or body.get("custom_destination") or "").strip()
     custom_spot_label: str | None = None
     allow_enroute = bool(body.get("allow_enroute", False))
 
@@ -203,7 +203,7 @@ async def create_ride(request: Request) -> JSONResponse:
     now = utcnow()
     max_horizon = now + timedelta(hours=24)
 
-    raw_start = body.get("window_start")
+    raw_start = body.get("ride_time") or body.get("window_start")
     raw_end = body.get("window_end")
     try:
         if is_sprint_now and not raw_start:

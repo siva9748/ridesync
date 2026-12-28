@@ -51,7 +51,8 @@
       <symbol id="ico-trash" viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></symbol>
       <symbol id="ico-phone" viewBox="0 0 24 24"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"/></symbol>
       <symbol id="ico-mail" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></symbol>
-      <symbol id="ico-history" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></symbol>
+      <symbol id="ico-user" viewBox="0 0 24 24"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></symbol>
+      <symbol id="ico-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></symbol>
     </defs>
   </svg>
 
@@ -67,7 +68,7 @@
       </div>
 
       <p class="gate-copy">
-        Share rides leaving SSN Main Gate. Enter your SNUC email &amp; mobile number to connect with matched co-riders.
+        Share rides leaving SSN Main Gate. Sign in with your official SNUC college mail and mobile number.
       </p>
 
       <div id="auth-error-banner" class="alert alert-danger hidden" role="alert"></div>
@@ -76,16 +77,14 @@
         <div class="form-group">
           <label class="field-label" for="login-email">
             <svg class="ico ico-sm"><use href="#ico-mail"/></svg>
-            <span>SNUC Email</span>
+            <span>Official SNUC college mail</span>
           </label>
           <input
             type="email"
             id="login-email"
-            placeholder="name26150014@snuchennai.edu.in"
             required
             autocomplete="email"
           />
-          <span class="hint">Format: name + 8-digit roll number @snuchennai.edu.in</span>
         </div>
 
         <div class="form-group">
@@ -96,17 +95,16 @@
           <input
             type="tel"
             id="login-phone"
-            placeholder="9876543210"
             required
             inputmode="tel"
             autocomplete="tel"
           />
-          <span class="hint">Shared ONLY inside an accepted Ride Room. Never shown on Public Board.</span>
+          <span class="hint">Shared only inside an accepted Ride Room.</span>
         </div>
 
         <div class="form-group">
           <label class="field-label" for="login-alias">Display Alias (optional)</label>
-          <input type="text" id="login-alias" placeholder="e.g. MintFalcon" maxlength="24" autocomplete="off" />
+          <input type="text" id="login-alias" maxlength="24" autocomplete="off" />
         </div>
 
         <button type="submit" id="btn-snuc-login" class="btn btn-primary btn-lg btn-block">
@@ -157,14 +155,7 @@
       <div class="topbar-inner">
         <div class="topbar-left">
           <img src="/static/icons/icon.svg" alt="" width="36" height="36" class="topbar-logo" />
-          <div class="topbar-brand-stack">
-            <span class="topbar-title">RideSync</span>
-            <button type="button" id="btn-edit-alias" class="alias-pill" title="Edit alias">
-              <span id="user-campus-badge" class="campus-tag">SNUC</span>
-              <span id="user-alias-text" class="alias-name">Student</span>
-              <svg class="ico ico-xs"><use href="#ico-edit"/></svg>
-            </button>
-          </div>
+          <span class="topbar-title">RideSync</span>
         </div>
 
         <div class="topbar-actions">
@@ -172,13 +163,12 @@
             <svg class="ico ico-sm"><use href="#ico-shield-check"/></svg>
             <span id="geo-badge-text">On campus</span>
           </button>
-          <button type="button" id="btn-data-audit" class="icon-btn" title="My Stored Data" aria-label="My Stored Data">
-            <svg class="ico ico-sm"><use href="#ico-db"/></svg>
-            <span class="btn-label-desktop">Data</span>
-          </button>
-          <button type="button" id="btn-logout" class="icon-btn" title="Sign out" aria-label="Sign out">
-            <svg class="ico ico-sm"><use href="#ico-logout"/></svg>
-            <span class="btn-label-desktop">Sign out</span>
+          <button type="button" id="btn-profile" class="profile-btn" title="User Profile" aria-label="User Profile">
+            <span class="profile-avatar" aria-hidden="true">
+              <svg class="ico ico-sm"><use href="#ico-user"/></svg>
+            </span>
+            <span id="user-alias-text" class="profile-btn-name">Student</span>
+            <span id="user-campus-badge" class="campus-tag">SNUC</span>
           </button>
         </div>
       </div>
@@ -194,27 +184,25 @@
     </div>
 
     <main class="app-main">
-      <!-- ==================== TAB 1: BROWSE (FRONT PAGE) ==================== -->
-      <section id="tab-browse" class="tab-panel" aria-label="Leaving SSN Main Gate">
+      <!-- ==================== TAB 1: BROWSE (OPEN RIDES) ==================== -->
+      <section id="tab-browse" class="tab-panel" aria-label="Open Rides">
         <div class="browse-head">
-          <div>
-            <h2>Leaving SSN Main Gate</h2>
-          </div>
-          <div class="browse-toggles">
-            <button type="button" id="filter-quick-hop" class="chip chip-compact">
-              <svg class="ico ico-sm"><use href="#ico-zap"/></svg>
-              <span>Quick Hops</span>
-            </button>
-            <button type="button" id="filter-women-only" class="chip chip-compact">
-              <svg class="ico ico-sm"><use href="#ico-shield"/></svg>
-              <span>Women-Only</span>
-            </button>
-          </div>
+          <h2>Open Rides</h2>
+        </div>
+
+        <div class="search-bar-wrap">
+          <svg class="ico ico-sm search-bar-ico"><use href="#ico-search"/></svg>
+          <input
+            type="search"
+            id="browse-search"
+            class="search-bar-input"
+            placeholder="Search destination…"
+            autocomplete="off"
+            aria-label="Search destination"
+          />
         </div>
 
         <div id="pulse-banner" class="pulse-line hidden" aria-live="polite"></div>
-
-        <div id="browse-spot-chips" class="spot-strip" aria-label="Filter destination"></div>
 
         <div id="browse-rides-list" class="rides-grid"></div>
 
@@ -222,7 +210,7 @@
       </section>
 
       <!-- ==================== TAB 2: POST ==================== -->
-      <section id="tab-post" class="tab-panel narrow-panel hidden" aria-label="Post a ride leaving SSN Main Gate">
+      <section id="tab-post" class="tab-panel narrow-panel hidden" aria-label="Post a ride">
         <div class="section-head">
           <h2>Post a Ride</h2>
           <p class="muted">Pickup at SSN Main Gate</p>
@@ -231,40 +219,21 @@
         <div id="post-feedback" class="alert hidden" role="status"></div>
 
         <form id="post-ride-form" class="post-form card">
-          <!-- Visibility -->
-          <div class="segmented-cards">
-            <label class="vis-option">
-              <input type="radio" name="visibility" value="PRIVATE_BEACON" checked />
-              <div class="vis-card">
-                <div class="vis-card-head">
-                  <svg class="ico ico-sm"><use href="#ico-lock"/></svg>
-                  <span>Private Beacon</span>
-                </div>
-                <span>Same-spot match only</span>
-              </div>
-            </label>
-            <label class="vis-option">
-              <input type="radio" name="visibility" value="PUBLIC_BOARD" />
-              <div class="vis-card">
-                <div class="vis-card-head">
-                  <svg class="ico ico-sm"><use href="#ico-globe"/></svg>
-                  <span>Public Board</span>
-                </div>
-                <span>Visible to campus</span>
-              </div>
-            </label>
-          </div>
-
-          <!-- Destination (Preset or Custom) -->
+          <!-- Destination -->
           <div class="form-group">
-            <label class="field-label" for="post-spot">
+            <label class="field-label" for="post-destination">
               <svg class="ico ico-sm"><use href="#ico-pin"/></svg>
               <span>Destination</span>
             </label>
-            <select id="post-spot" name="spot_code" required></select>
-            <div id="post-custom-wrap" class="hidden mt-8">
-              <input type="text" id="post-custom-dest" maxlength="48" placeholder="e.g. Besant Nagar, T Nagar" autocomplete="off" />
-            </div>
+            <input
+              type="text"
+              id="post-destination"
+              name="destination"
+              maxlength="48"
+              placeholder="e.g. Airport, Central, Siruseri"
+              required
+              autocomplete="off"
+            />
           </div>
 
           <!-- Preferred App -->
@@ -277,23 +246,14 @@
             <input type="hidden" name="preferred_app" id="post-preferred-app" value="ANY" />
           </div>
 
-          <!-- Departure -->
+          <!-- Ride Time -->
           <div class="form-group">
-            <label class="field-label">
+            <label class="field-label" for="post-ride-time">
               <svg class="ico ico-sm"><use href="#ico-clock"/></svg>
-              <span>Departure</span>
+              <span>Ride Time</span>
             </label>
             <div id="post-time-presets" class="chips-wrap"></div>
-            <div class="datetime-grid mt-8">
-              <div class="form-group-tight">
-                <label class="sub-label" for="post-window-start">From</label>
-                <input type="datetime-local" id="post-window-start" name="window_start" required />
-              </div>
-              <div class="form-group-tight">
-                <label class="sub-label" for="post-window-end">To</label>
-                <input type="datetime-local" id="post-window-end" name="window_end" required />
-              </div>
-            </div>
+            <input type="datetime-local" id="post-ride-time" name="ride_time" class="mt-8" required />
           </div>
 
           <!-- Party & Seats -->
@@ -320,24 +280,6 @@
                 <option value="6">6 (SUV)</option>
               </select>
             </div>
-          </div>
-
-          <!-- Toggles -->
-          <div class="toggle-list">
-            <label class="switch-row">
-              <span class="switch-row-label">
-                <svg class="ico ico-sm"><use href="#ico-shield"/></svg>
-                <span>Women-Only</span>
-              </span>
-              <input type="checkbox" id="post-women-only" />
-            </label>
-            <label class="switch-row" id="enroute-toggle-row">
-              <span class="switch-row-label">
-                <svg class="ico ico-sm"><use href="#ico-route"/></svg>
-                <span>Allow 1 en-route stop</span>
-              </span>
-              <input type="checkbox" id="post-allow-enroute" />
-            </label>
           </div>
 
           <!-- Optional extras -->
@@ -385,20 +327,20 @@
           <input type="hidden" id="post-is-sprint" name="is_sprint_now" value="false" />
 
           <button type="submit" id="btn-submit-ride" class="btn btn-primary btn-lg btn-block">
-            Emit Private Beacon
+            Post Ride
           </button>
         </form>
       </section>
 
-      <!-- ==================== TAB 3: RADAR ==================== -->
-      <section id="tab-radar" class="tab-panel narrow-panel hidden" aria-label="My radar and requests">
+      <!-- ==================== TAB 3: MY RIDES ==================== -->
+      <section id="tab-radar" class="tab-panel narrow-panel hidden" aria-label="My rides and requests">
         <div class="section-head row-between">
           <div>
-            <h2>Radar</h2>
-            <p class="muted" id="radar-poll-status">Your beacon &amp; matches</p>
+            <h2>My Rides</h2>
+            <p class="muted" id="radar-poll-status">Your active ride &amp; requests</p>
           </div>
           <div class="row-gap">
-            <button type="button" id="btn-enable-notifs" class="icon-btn hidden" title="Enable match alerts" aria-label="Enable match alerts">
+            <button type="button" id="btn-enable-notifs" class="icon-btn hidden" title="Enable alerts" aria-label="Enable alerts">
               <svg class="ico ico-sm"><use href="#ico-bell"/></svg>
             </button>
             <button type="button" id="btn-refresh-radar" class="icon-btn" title="Refresh" aria-label="Refresh">
@@ -416,10 +358,6 @@
         <div id="radar-merges-wrap" class="radar-block hidden">
           <h3 class="block-title">Group Merge (2+2)</h3>
           <div id="radar-merges" class="stack"></div>
-        </div>
-        <div id="radar-matches-wrap" class="radar-block hidden">
-          <h3 class="block-title">Same-Spot Matches</h3>
-          <div id="radar-matches" class="stack"></div>
         </div>
         <div id="radar-outgoing-wrap" class="radar-block hidden">
           <h3 class="block-title">Sent Requests</h3>
@@ -585,8 +523,8 @@
         <span class="nav-label">Post</span>
       </button>
       <button type="button" class="nav-item" data-tab="radar">
-        <svg class="ico ico-lg"><use href="#ico-radar"/></svg>
-        <span class="nav-label">Radar</span>
+        <svg class="ico ico-lg"><use href="#ico-car"/></svg>
+        <span class="nav-label">My Rides</span>
         <span id="nav-radar-badge" class="nav-badge hidden">0</span>
       </button>
       <button type="button" class="nav-item" data-tab="room">
@@ -628,76 +566,62 @@
             </select>
           </div>
         </div>
-        <div class="form-group" id="req-drop-group">
-          <label class="field-label" for="req-drop-spot">En-route drop (optional)</label>
-          <select id="req-drop-spot"></select>
-        </div>
         <button type="submit" class="btn btn-primary btn-block">Send Request</button>
       </form>
     </div>
   </div>
 
-  <div id="modal-audit" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-audit-title">
+  <div id="modal-profile" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-profile-title">
     <div class="modal-sheet card">
       <div class="modal-head">
-        <h3 id="modal-audit-title">
-          <svg class="ico ico-sm"><use href="#ico-db"/></svg>
-          <span>My Stored Data</span>
+        <h3 id="modal-profile-title">
+          <svg class="ico ico-sm"><use href="#ico-user"/></svg>
+          <span>Your Profile</span>
         </h3>
-        <button type="button" class="icon-close" data-close-modal="modal-audit" aria-label="Close">
+        <button type="button" class="icon-close" data-close-modal="modal-profile" aria-label="Close">
           <svg class="ico"><use href="#ico-x"/></svg>
         </button>
       </div>
-      <div id="audit-geo-row" class="audit-geo-row">
-        <span id="audit-geo-status" class="small muted">Location status: —</span>
-        <button type="button" id="btn-audit-reverify" class="btn btn-secondary btn-sm">Re-verify</button>
-      </div>
 
-      <form id="phone-update-form" class="audit-phone-form">
-        <label class="field-label" for="audit-phone-input">
-          <svg class="ico ico-sm"><use href="#ico-phone"/></svg>
-          <span>Ride Room Contact Number</span>
-        </label>
-        <div class="row-gap">
-          <input type="tel" id="audit-phone-input" placeholder="9876543210" inputmode="tel" required />
-          <button type="submit" class="btn btn-secondary btn-sm">Update</button>
+      <div class="stack-md mt-8">
+        <form id="alias-form" class="profile-section">
+          <label class="field-label" for="alias-input">
+            <svg class="ico ico-sm"><use href="#ico-edit"/></svg>
+            <span>Display Alias</span>
+          </label>
+          <div class="row-gap">
+            <input type="text" id="alias-input" minlength="2" maxlength="24" required />
+            <button type="submit" class="btn btn-secondary btn-sm">Save</button>
+          </div>
+        </form>
+
+        <form id="phone-update-form" class="profile-section">
+          <label class="field-label" for="profile-phone-input">
+            <svg class="ico ico-sm"><use href="#ico-phone"/></svg>
+            <span>Mobile Number (Ride Room only)</span>
+          </label>
+          <div class="row-gap">
+            <input type="tel" id="profile-phone-input" inputmode="tel" required />
+            <button type="submit" class="btn btn-secondary btn-sm">Save</button>
+          </div>
+        </form>
+
+        <div class="audit-geo-row">
+          <span id="profile-geo-status" class="small muted">Location status: —</span>
+          <button type="button" id="btn-profile-reverify" class="btn btn-secondary btn-sm">Re-verify</button>
         </div>
-      </form>
 
-      <div class="audit-activity-section">
-        <div class="card-head-row">
-          <h4 class="activity-heading">
-            <svg class="ico ico-sm"><use href="#ico-history"/></svg>
-            <span>Cloud Status &amp; Recent Activity</span>
-          </h4>
-          <span id="audit-cloud-status" class="tag tag-accent">IDLE</span>
+        <div class="profile-footer-actions">
+          <button type="button" id="btn-logout" class="btn btn-ghost btn-block">
+            <svg class="ico ico-sm"><use href="#ico-logout"/></svg>
+            <span>Sign Out</span>
+          </button>
+          <button type="button" id="btn-delete-account" class="btn btn-danger btn-sm btn-block">
+            <svg class="ico ico-sm"><use href="#ico-trash"/></svg>
+            <span>Delete My Account &amp; Data</span>
+          </button>
         </div>
-        <div id="audit-activity-list" class="activity-list"></div>
       </div>
-
-      <p class="muted small mt-12">Exact record stored in SQLite:</p>
-      <pre id="audit-json-view" class="json-view">Loading…</pre>
-      <div class="danger-zone">
-        <button type="button" id="btn-delete-account" class="btn btn-danger btn-sm btn-block">
-          <svg class="ico ico-sm"><use href="#ico-trash"/></svg>
-          <span>Delete My Account &amp; Data</span>
-        </button>
-      </div>
-    </div>
-  </div>
-
-  <div id="modal-alias" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-alias-title">
-    <div class="modal-sheet card">
-      <div class="modal-head">
-        <h3 id="modal-alias-title">Display Alias</h3>
-        <button type="button" class="icon-close" data-close-modal="modal-alias" aria-label="Close">
-          <svg class="ico"><use href="#ico-x"/></svg>
-        </button>
-      </div>
-      <form id="alias-form" class="stack-md mt-12">
-        <input type="text" id="alias-input" minlength="2" maxlength="24" required placeholder="e.g. MintFalcon" />
-        <button type="submit" class="btn btn-primary btn-block">Save</button>
-      </form>
     </div>
   </div>
 

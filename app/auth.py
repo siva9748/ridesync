@@ -375,15 +375,12 @@ async def exchange_microsoft_code(code: str, oauth_cookie: str, returned_state: 
 
 
 def validate_snuc_email_regex(email: str) -> str:
-    """Validate SNUC institutional email format: name<8-digits>@snuchennai.edu.in."""
+    """Validate SNUC institutional email format."""
     if not isinstance(email, str):
-        raise AuthError("Enter your SNUC email (name<8-digits>@snuchennai.edu.in).")
+        raise AuthError("Enter your official SNUC college mail.")
     cleaned = email.strip().lower()
     if len(cleaned) > 254 or not _SNUC_EMAIL_RE.fullmatch(cleaned):
-        raise AuthError(
-            "Use your SNUC email in the format name<8-digits>@snuchennai.edu.in "
-            "(e.g. sivasujay26150014@snuchennai.edu.in)."
-        )
+        raise AuthError("Please enter your official SNUC college mail.")
     return cleaned
 
 

@@ -8,14 +8,13 @@ import { api, RoomSocket } from './api.js';
 import { buildSafetySummary, buildWhatsAppBridge } from './helpers.js';
 
 const STORAGE_KEYS = {
-  CATALOG: 'ridesync_catalog_v7',
-  ROOM: 'ridesync_active_room_v7',
+  CATALOG: 'ridesync_catalog_v8',
+  ROOM: 'ridesync_active_room_v8',
 };
 
 const SNUC_EMAIL_RE = /^[a-zA-Z][a-zA-Z.]*[0-9]{8}@snuchennai\.edu\.in$/i;
 const INDIAN_MOBILE_RE = /^[6-9][0-9]{9}$/;
 
-const CUSTOM_SPOT_VALUE = '__CUSTOM__';
 const RADAR_POLL_MS = 18000;
 
 const state = {
@@ -26,15 +25,12 @@ const state = {
   browseFilters: {
     spot_code: '',
     ride_id: '',
-    quick_hop: false,
-    women_only: false,
+    search: '',
   },
   publicRides: [],
-  activeCustomSpots: [],
   pulse: null,
   radar: {
     my_ride: null,
-    radar_matches: [],
     merge_suggestions: [],
     incoming_requests: [],
     outgoing_requests: [],
@@ -366,19 +362,6 @@ function populateCatalogControls() {
   const cat = state.catalog;
   if (!cat) return;
 
-  const spotSelect = $('#post-spot');
-  const buildGroup = (label, list) =>
-    `<optgroup label="${escapeHtml(label)}">${list
-      .map((s) => `<option value="${escapeHtml(s.code)}">${escapeHtml(s.name)}</option>`)
-      .join('')}</optgroup>`;
-
-  spotSelect.innerHTML =
-    buildGroup('Quick Hops (<10 km)', cat.spots.filter((s) => s.is_quick_hop)) +
-    buildGroup('OMR Corridor', cat.spots.filter((s) => !s.is_quick_hop && s.corridor === 'OMR')) +
-    buildGroup('GST / West Corridor', cat.spots.filter((s) => !s.is_quick_hop && s.corridor === 'GST_WEST')) +
-    `<optgroup label="Other"><option value="${CUSTOM_SPOT_VALUE}">Custom destination…</option></optgroup>`;
-  if (cat.spots.some((s) => s.code === 'AIRPORT')) spotSelect.value = 'AIRPORT';
-
   const apps = cat.preferred_apps || [
     { code: 'ANY', label: 'Any' },
     { code: 'UBER', label: 'Uber' },
@@ -393,49 +376,16 @@ function populateCatalogControls() {
     )
     .join('');
 
-  const reqDrop = $('#req-drop-spot');
-  reqDrop.innerHTML =
-    `<option value="">Same destination</option>` +
-    cat.spots.map((s) => `<option value="${escapeHtml(s.code)}">${escapeHtml(s.short_name)}</option>`).join('');
-
   $('#post-time-presets').innerHTML = (cat.bell_presets || [])
     .map((p) => `<button type="button" class="chip" data-time-preset="${escapeHtml(p.code)}">${escapeHtml(p.label)}</button>`)
     .join('');
 
-  setPostWindowOffset(15, 45, false);
-  renderBrowseSpotChips();
+  setPostRideTimeOffset(15, false);
 }
 
-function renderBrowseSpotChips() {
-  const cat = state.catalog;
-  if (!cat) return;
-  const current = state.browseFilters.spot_code;
-  const all = [
-    { code: '', short_name: 'All' },
-    ...cat.spots,
-    ...(state.activeCustomSpots || []),
-  ];
-  $('#browse-spot-chips').innerHTML = all
-    .map(
-      (s) =>
-        `<button type="button" class="chip ${s.code === current ? 'active' : ''}" data-browse-spot="${escapeHtml(s.code)}">${escapeHtml(s.short_name)}</button>`
-    )
-    .join('');
-}
-
-function syncCustomDestinationUi() {
-  const isCustom = $('#post-spot').value === CUSTOM_SPOT_VALUE;
-  $('#post-custom-wrap').classList.toggle('hidden', !isCustom);
-  $('#post-custom-dest').required = isCustom;
-  $('#enroute-toggle-row').classList.toggle('hidden', isCustom);
-  if (isCustom) $('#post-allow-enroute').checked = false;
-}
-
-function setPostWindowOffset(startOffsetMins, durationMins, isSprint = false) {
+function setPostRideTimeOffset(startOffsetMins, isSprint = false) {
   const start = new Date(Date.now() + startOffsetMins * 60000);
-  const end = new Date(start.getTime() + durationMins * 60000);
-  $('#post-window-start').value = toDatetimeLocalValue(start);
-  $('#post-window-end').value = toDatetimeLocalValue(end);
+  $('#post-ride-time').value = toDatetimeLocalValue(start);
   $('#post-is-sprint').value = isSprint ? 'true' : 'false';
 }
 
@@ -443,15 +393,14 @@ function applyBellPreset(presetCode) {
   const p = (state.catalog?.bell_presets || []).find((x) => x.code === presetCode);
   if (!p) return;
   if (p.kind === 'sprint') {
-    setPostWindowOffset(0, p.window_minutes || 15, true);
+    setPostRideTimeOffset(0, true);
     return;
   }
   const d = new Date();
   if (p.next_day) d.setDate(d.getDate() + 1);
   d.setHours(p.hour ?? 16, p.minute ?? 30, 0, 0);
   if (!p.next_day && d.getTime() < Date.now() - 5 * 60000) d.setDate(d.getDate() + 1);
-  $('#post-window-start').value = toDatetimeLocalValue(d);
-  $('#post-window-end').value = toDatetimeLocalValue(new Date(d.getTime() + 30 * 60000));
+  $('#post-ride-time').value = toDatetimeLocalValue(d);
   $('#post-is-sprint').value = 'false';
 }
 
@@ -505,10 +454,11 @@ function renderPulse() {
 
 async function loadPublicRides() {
   try {
-    const data = await api.getPublicRides(state.browseFilters);
+    const data = await api.getPublicRides({
+      spot_code: state.browseFilters.spot_code,
+      ride_id: state.browseFilters.ride_id,
+    });
     state.publicRides = data.rides || [];
-    state.activeCustomSpots = data.custom_spots || [];
-    renderBrowseSpotChips();
     renderPublicRides();
   } catch (err) {
     if (err.status === 401) showAuthGate(state.authConfig || {});
@@ -521,40 +471,44 @@ function renderRideTags(r) {
   if (r.preferred_app && r.preferred_app !== 'ANY') {
     tags.push(`<span class="tag">${icon('car')} ${escapeHtml(r.preferred_app_label || r.preferred_app)}</span>`);
   }
-  if (r.gender_pref === 'WOMEN_ONLY') tags.push(`<span class="tag tag-pink">${icon('shield')} Women-Only</span>`);
   if (r.timing_flex === 'STRICT') tags.push(`<span class="tag tag-warn">${icon('clock')} Strict</span>`);
   if (r.party_size >= 2) tags.push(`<span class="tag">${icon('users')} ${r.party_size} together</span>`);
-  if (r.is_custom_spot) tags.push('<span class="tag">Custom</span>');
-  if (r.allow_enroute) tags.push('<span class="tag">En-route</span>');
-  if (r.match_type === 'EN_ROUTE_CORRIDOR') tags.push('<span class="tag tag-accent">En-route match</span>');
   if (r.round_trip_return) tags.push(`<span class="tag">Return ${escapeHtml(r.round_trip_return)}</span>`);
   return tags.join('');
 }
 
 function renderPublicRides() {
   const list = $('#browse-rides-list');
-  if (!state.publicRides.length) {
+  const q = (state.browseFilters.search || '').trim().toLowerCase();
+  const filtered = q
+    ? state.publicRides.filter((r) => {
+        const hay = `${r.spot_short || ''} ${r.spot_name || ''} ${r.note || ''} ${r.preferred_app_label || ''}`.toLowerCase();
+        return hay.includes(q);
+      })
+    : state.publicRides;
+
+  if (!filtered.length) {
     list.innerHTML = `
       <div class="card empty-card">
         <div class="empty-ico-wrap">${icon('compass', 'lg')}</div>
-        <h3>No open rides right now</h3>
-        <p class="muted">Emit a Private Beacon to match silently, or post a ride leaving SSN Main Gate.</p>
+        <h3>${q ? 'No matching rides' : 'No open rides right now'}</h3>
+        <p class="muted">${q ? 'Try a different destination or post your own ride.' : 'Post a ride leaving SSN Main Gate to find co-riders.'}</p>
         <div class="empty-actions">
           <button type="button" class="btn btn-primary btn-sm" data-jump-tab="post">+ Post Ride</button>
-          ${state.browseFilters.ride_id || state.browseFilters.spot_code ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-clear-filters">Show All</button>` : ''}
+          ${q || state.browseFilters.ride_id || state.browseFilters.spot_code ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-clear-filters">Show All</button>` : ''}
         </div>
       </div>`;
     return;
   }
 
-  list.innerHTML = state.publicRides
+  list.innerHTML = filtered
     .map((r) => {
       const full = r.seats_open <= 0 || r.status === 'FULL';
       const tags = renderRideTags(r);
 
       let actions = '';
       if (r.is_mine) {
-        actions = `<button type="button" class="btn btn-ghost btn-sm" data-jump-tab="radar">Manage in Radar</button>`;
+        actions = `<button type="button" class="btn btn-ghost btn-sm" data-jump-tab="radar">Manage in My Rides</button>`;
       } else if (full) {
         actions = `
           <button type="button" class="btn btn-secondary btn-sm" data-action="waitlist" data-ride-id="${escapeHtml(r.id)}" data-on-waitlist="${r.on_waitlist ? 'true' : 'false'}">
@@ -589,30 +543,10 @@ function renderPublicRides() {
 }
 
 /* ======================== TAB 2: POST ======================== */
-function updateSubmitButtonLabel() {
-  const vis = document.querySelector('input[name="visibility"]:checked')?.value || 'PRIVATE_BEACON';
-  $('#btn-submit-ride').textContent =
-    vis === 'PUBLIC_BOARD' ? 'Publish to Public Board' : 'Emit Private Beacon';
-}
-
 function prefillSecondGroup(ride) {
   switchTab('post');
-  const pubRadio = document.querySelector('input[name="visibility"][value="PUBLIC_BOARD"]');
-  if (pubRadio) pubRadio.checked = true;
-  updateSubmitButtonLabel();
-
-  if (ride.is_custom_spot) {
-    $('#post-spot').value = CUSTOM_SPOT_VALUE;
-    $('#post-custom-dest').value = ride.custom_spot_label || ride.spot_short || '';
-  } else if (ride.spot_code) {
-    $('#post-spot').value = ride.spot_code;
-  }
-  syncCustomDestinationUi();
-
-  if (ride.window_start) $('#post-window-start').value = toDatetimeLocalValue(new Date(ride.window_start));
-  if (ride.window_end) $('#post-window-end').value = toDatetimeLocalValue(new Date(ride.window_end));
-  $('#post-women-only').checked = ride.gender_pref === 'WOMEN_ONLY';
-  $('#post-allow-enroute').checked = Boolean(ride.allow_enroute) && !ride.is_custom_spot;
+  $('#post-destination').value = ride.custom_spot_label || ride.spot_short || ride.spot_name || '';
+  if (ride.window_start) $('#post-ride-time').value = toDatetimeLocalValue(new Date(ride.window_start));
   showToast(`Pre-filled 2nd group for ${ride.spot_short}`);
 }
 
@@ -621,39 +555,39 @@ async function handleCreateRide(e) {
   const feedback = $('#post-feedback');
   feedback.classList.add('hidden');
 
-  const startDate = new Date($('#post-window-start').value);
-  const endDate = new Date($('#post-window-end').value);
-  if (Number.isNaN(startDate.getTime()) || Number.isNaN(endDate.getTime()) || endDate <= startDate) {
+  const destination = $('#post-destination').value.trim();
+  if (destination.length < 2) {
     feedback.className = 'alert alert-danger';
-    feedback.textContent = 'End time must be after start time.';
+    feedback.textContent = 'Enter a destination (at least 2 characters).';
     return;
   }
 
-  const isCustom = $('#post-spot').value === CUSTOM_SPOT_VALUE;
-  const customDest = $('#post-custom-dest').value.trim();
-  if (isCustom && customDest.length < 2) {
+  const startDate = new Date($('#post-ride-time').value);
+  if (Number.isNaN(startDate.getTime())) {
     feedback.className = 'alert alert-danger';
-    feedback.textContent = 'Enter a custom destination name (at least 2 characters).';
+    feedback.textContent = 'Select a valid ride time.';
     return;
   }
 
   const partySize = Number($('#post-party-size').value) || 1;
   const totalSeats = Math.max(partySize + 1, Number($('#post-total-seats').value) || 4);
+  const isSprint = $('#post-is-sprint').value === 'true';
+  const endDate = new Date(startDate.getTime() + (isSprint ? 15 : 30) * 60000);
 
   const payload = {
-    visibility: document.querySelector('input[name="visibility"]:checked')?.value || 'PRIVATE_BEACON',
-    spot_code: isCustom ? undefined : $('#post-spot').value,
-    custom_destination: isCustom ? customDest : undefined,
+    visibility: 'PUBLIC_BOARD',
+    destination,
     preferred_app: $('#post-preferred-app').value || 'ANY',
-    allow_enroute: isCustom ? false : $('#post-allow-enroute').checked,
+    allow_enroute: false,
     party_size: partySize,
     total_seats: totalSeats,
-    gender_pref: $('#post-women-only').checked ? 'WOMEN_ONLY' : 'ANY',
+    gender_pref: 'ANY',
     luggage_size: $('#post-luggage-size').value,
     timing_flex: $('#post-timing-flex').value,
-    is_sprint_now: $('#post-is-sprint').value === 'true',
+    is_sprint_now: isSprint,
     round_trip_return: $('#post-round-trip').value.trim() || null,
     note: $('#post-note').value.trim() || null,
+    ride_time: startDate.toISOString(),
     window_start: startDate.toISOString(),
     window_end: endDate.toISOString(),
   };
@@ -662,7 +596,7 @@ async function handleCreateRide(e) {
   btn.disabled = true;
   try {
     const res = await api.createRide(payload);
-    showToast(res.replaced_previous ? 'Updated your active ride.' : payload.visibility === 'PUBLIC_BOARD' ? 'Published!' : 'Beacon active.');
+    showToast(res.replaced_previous ? 'Updated your active ride.' : 'Ride posted!');
     $('#post-note').value = '';
     await Promise.all([loadMyRadar({ silent: true }), loadPublicRides(), loadPulse()]);
     switchTab('radar');
@@ -675,13 +609,12 @@ async function handleCreateRide(e) {
   }
 }
 
-/* ======================== TAB 3: RADAR ======================== */
+/* ======================== TAB 3: MY RIDES ======================== */
 async function loadMyRadar({ silent = false } = {}) {
   try {
     state.radar = await api.getMyRadar();
     const signalCount =
       (state.radar.incoming_requests?.length || 0) +
-      (state.radar.radar_matches?.length || 0) +
       (state.radar.merge_suggestions?.length || 0);
     if (silent) maybeNotifyNewRadarSignal(signalCount);
     else state.lastSignalCount = signalCount;
@@ -692,7 +625,7 @@ async function loadMyRadar({ silent = false } = {}) {
 }
 
 function renderRadar() {
-  const { my_ride, radar_matches, merge_suggestions, incoming_requests, outgoing_requests, waitlist_rides } = state.radar;
+  const { my_ride, merge_suggestions, incoming_requests, outgoing_requests, waitlist_rides } = state.radar;
   const badgeCount = (incoming_requests?.length || 0) + (merge_suggestions?.length || 0);
   const navBadge = $('#nav-radar-badge');
   navBadge.textContent = String(badgeCount);
@@ -702,21 +635,20 @@ function renderRadar() {
   if (!my_ride) {
     myWrap.innerHTML = `
       <div class="card empty-card">
-        <div class="empty-ico-wrap">${icon('radar', 'lg')}</div>
-        <h3>No active beacon</h3>
-        <p class="muted">Emit a private beacon to find students heading to the same place.</p>
+        <div class="empty-ico-wrap">${icon('car', 'lg')}</div>
+        <h3>No active ride</h3>
+        <p class="muted">Post a ride leaving SSN Main Gate to connect with fellow students.</p>
         <div class="empty-actions">
-          <button type="button" class="btn btn-primary btn-sm" data-jump-tab="post">+ Emit Beacon</button>
+          <button type="button" class="btn btn-primary btn-sm" data-jump-tab="post">+ Post Ride</button>
         </div>
       </div>`;
   } else {
-    const isBeacon = my_ride.visibility === 'PRIVATE_BEACON';
     const tags = renderRideTags(my_ride);
     myWrap.innerHTML = `
       <article class="card ride-card">
         <div class="ride-top">
           <div>
-            <span class="tag tag-accent">${icon(isBeacon ? 'lock' : 'globe')} ${isBeacon ? 'Private Beacon' : 'Public Board'}</span>
+            <span class="tag tag-accent">${icon('globe')} Open Ride</span>
             <div class="ride-title mt-8">${escapeHtml(my_ride.spot_short || my_ride.spot_name)}</div>
             <div class="ride-meta">
               <span class="meta-item">${icon('clock')} ${escapeHtml(formatWindow(my_ride.window_start, my_ride.window_end))}</span>
@@ -745,7 +677,7 @@ function renderRadar() {
         <div class="ride-top">
           <div>
             <div class="ride-title">${escapeHtml(req.requester_alias)} <span class="campus-tag">${escapeHtml(req.requester_campus)}</span></div>
-            <div class="ride-meta">Party of ${req.requester_party_size} · ${escapeHtml(req.requester_luggage)}${req.requester_drop_label ? ` · ${escapeHtml(req.requester_drop_label)}` : ''}</div>
+            <div class="ride-meta">Party of ${req.requester_party_size} · ${escapeHtml(req.requester_luggage)}</div>
           </div>
         </div>
         <div class="ride-actions">
@@ -779,28 +711,6 @@ function renderRadar() {
           </div>
         </div>`;
     })
-    .join('');
-
-  $('#radar-matches-wrap').classList.toggle('hidden', !radar_matches?.length);
-  $('#radar-matches').innerHTML = (radar_matches || [])
-    .map(
-      (m) => `
-      <div class="card ride-card">
-        <div class="ride-top">
-          <div>
-            <div class="ride-title">${escapeHtml(m.spot_short || m.spot_name)}</div>
-            <div class="ride-meta">
-              <span class="meta-item">${icon('clock')} ${escapeHtml(formatWindow(m.window_start, m.window_end))}</span>
-              ${m.preferred_app && m.preferred_app !== 'ANY' ? `<span class="meta-item">${icon('car')} ${escapeHtml(m.preferred_app_label)}</span>` : ''}
-            </div>
-          </div>
-          <div class="ride-price"><strong>${m.seats_open} open</strong></div>
-        </div>
-        <div class="ride-actions">
-          <button type="button" class="btn btn-primary btn-sm" data-action="quick-request" data-ride-id="${escapeHtml(m.id)}" data-req-type="BEACON_PING">Ping to Share</button>
-        </div>
-      </div>`
-    )
     .join('');
 
   $('#radar-outgoing-wrap').classList.toggle('hidden', !outgoing_requests?.length);
@@ -1060,44 +970,17 @@ function openRequestModal(rideId, reqType = 'JOIN') {
     : '';
   $('#req-party-size').value = '1';
   $('#req-luggage').value = 'SMALL';
-  $('#req-drop-spot').value = '';
-  $('#req-drop-group').classList.toggle('hidden', ride ? !ride.allow_enroute : false);
   openModal('modal-request');
 }
 
-async function openAuditModal() {
-  openModal('modal-audit');
+function openProfileModal() {
+  $('#alias-input').value = state.user?.alias || '';
+  $('#profile-phone-input').value = state.user?.phone_number || '';
   const exp = state.user?.geofence_expires_at;
-  $('#audit-geo-status').textContent = exp
+  $('#profile-geo-status').textContent = exp
     ? `Campus verified until ${formatTime(exp)}`
     : 'Campus location not currently verified';
-  $('#audit-phone-input').value = state.user?.phone_number || '';
-  $('#audit-cloud-status').textContent = (state.user?.current_status || 'IDLE').replace(/_/g, ' ');
-  $('#audit-activity-list').innerHTML = '<div class="hint">Loading activity…</div>';
-  $('#audit-json-view').textContent = 'Loading…';
-
-  try {
-    const [auditData, activityData] = await Promise.all([api.getDataAudit(), api.getMyActivity(20)]);
-    $('#audit-json-view').textContent = JSON.stringify(auditData, null, 2);
-    $('#audit-cloud-status').textContent = (activityData.current_status || 'IDLE').replace(/_/g, ' ');
-    const items = activityData.actions || [];
-    if (!items.length) {
-      $('#audit-activity-list').innerHTML = '<div class="hint">No activity recorded yet.</div>';
-    } else {
-      $('#audit-activity-list').innerHTML = items
-        .map(
-          (a) => `
-          <div class="activity-item">
-            <span class="activity-summary">${escapeHtml(a.summary || a.action_type)}</span>
-            <span class="activity-time">${escapeHtml(formatTime(a.created_at))}</span>
-          </div>`
-        )
-        .join('');
-    }
-  } catch (err) {
-    $('#audit-json-view').textContent = `Error: ${err.message}`;
-    $('#audit-activity-list').innerHTML = `<div class="hint">Could not load activity.</div>`;
-  }
+  openModal('modal-profile');
 }
 
 function openFlagModal() {
@@ -1122,13 +1005,13 @@ function bindGlobalEvents() {
     const alias = $('#login-alias').value.trim();
 
     if (!SNUC_EMAIL_RE.test(email)) {
-      errBox.textContent = 'Use your SNUC email in the format name<8-digits>@snuchennai.edu.in (e.g. sivasujay26150014@snuchennai.edu.in).';
+      errBox.textContent = 'Please enter your official SNUC college mail.';
       errBox.classList.remove('hidden');
       return;
     }
     const digits = rawPhone.replace(/[\s\-().+]/g, '').replace(/^91(?=\d{10}$)/, '').replace(/^0(?=\d{10}$)/, '');
     if (!INDIAN_MOBILE_RE.test(digits)) {
-      errBox.textContent = 'Enter a valid 10-digit Indian mobile number (starting with 6-9).';
+      errBox.textContent = 'Enter a valid 10-digit Indian mobile number.';
       errBox.classList.remove('hidden');
       return;
     }
@@ -1146,14 +1029,13 @@ function bindGlobalEvents() {
     }
   });
 
-  // Update phone number inside My Data modal
+  // Update phone number inside Profile modal
   $('#phone-update-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     try {
-      const res = await api.updatePhone($('#audit-phone-input').value.trim());
+      const res = await api.updatePhone($('#profile-phone-input').value.trim());
       state.user = res.user;
       showToast('Mobile number updated');
-      await openAuditModal();
     } catch (err) { showToast(err.message, 'error'); }
   });
 
@@ -1166,34 +1048,30 @@ function bindGlobalEvents() {
   $('#btn-geo-skip').addEventListener('click', () => enterApp(state.user));
   $('#btn-open-geo-gate').addEventListener('click', showGeoGate);
   $('#btn-geo-badge').addEventListener('click', showGeoGate);
-  $('#btn-audit-reverify').addEventListener('click', () => { closeModal('modal-audit'); showGeoGate(); });
+  $('#btn-profile-reverify').addEventListener('click', () => { closeModal('modal-profile'); showGeoGate(); });
   $('#btn-geo-logout').addEventListener('click', async () => {
     try { await api.logout(); } catch { /* ignore */ }
     showAuthGate(state.authConfig || { dev_auth_enabled: true });
   });
 
-  // Topbar & My Data deletion
-  $('#btn-edit-alias').addEventListener('click', () => {
-    $('#alias-input').value = state.user?.alias || '';
-    openModal('modal-alias');
-  });
+  // Topbar Profile & Account actions
+  $('#btn-profile').addEventListener('click', openProfileModal);
   $('#alias-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     try {
       const res = await api.updateAlias($('#alias-input').value.trim());
       state.user = res.user;
       renderUserHeader();
-      closeModal('modal-alias');
+      showToast('Alias updated');
     } catch (err) { showToast(err.message, 'error'); }
   });
-  $('#btn-data-audit').addEventListener('click', openAuditModal);
   $('#btn-delete-account').addEventListener('click', async () => {
-    if (!window.confirm('Delete your anonymous account, active rides, and room memberships permanently?')) return;
+    if (!window.confirm('Delete your account, active rides, and room memberships permanently?')) return;
     try {
       await api.deleteMe();
       localStorage.removeItem(STORAGE_KEYS.ROOM);
       state.room = null;
-      closeModal('modal-audit');
+      closeModal('modal-profile');
       showAuthGate(state.authConfig || { dev_auth_enabled: true });
       showToast('Account & data deleted');
     } catch (err) { showToast(err.message, 'error'); }
@@ -1202,6 +1080,7 @@ function bindGlobalEvents() {
     try { await api.logout(); } catch { /* ignore */ }
     localStorage.removeItem(STORAGE_KEYS.ROOM);
     state.room = null;
+    closeModal('modal-profile');
     showAuthGate(state.authConfig || { dev_auth_enabled: true });
   });
 
@@ -1210,7 +1089,7 @@ function bindGlobalEvents() {
     if (!('Notification' in window)) return;
     const res = await Notification.requestPermission();
     updateNotifButton();
-    if (res === 'granted') showToast('Match alerts enabled');
+    if (res === 'granted') showToast('Alerts enabled');
   });
 
   // Nav & delegated jumps/modals
@@ -1221,7 +1100,8 @@ function bindGlobalEvents() {
     if (e.target.id === 'btn-clear-filters') {
       state.browseFilters.spot_code = '';
       state.browseFilters.ride_id = '';
-      renderBrowseSpotChips();
+      state.browseFilters.search = '';
+      $('#browse-search').value = '';
       loadPublicRides();
       return;
     }
@@ -1230,32 +1110,17 @@ function bindGlobalEvents() {
     if (e.target.classList.contains('modal-backdrop')) e.target.classList.add('hidden');
   });
 
-  // Tab 1 Filters
-  $('#filter-quick-hop').addEventListener('click', (e) => {
-    state.browseFilters.quick_hop = !state.browseFilters.quick_hop;
-    e.currentTarget.classList.toggle('active', state.browseFilters.quick_hop);
-    loadPublicRides();
-  });
-  $('#filter-women-only').addEventListener('click', (e) => {
-    state.browseFilters.women_only = !state.browseFilters.women_only;
-    e.currentTarget.classList.toggle('active', state.browseFilters.women_only);
-    loadPublicRides();
-  });
-  $('#browse-spot-chips').addEventListener('click', (e) => {
-    const chip = e.target.closest('[data-browse-spot]');
-    if (!chip) return;
-    state.browseFilters.spot_code = chip.dataset.browseSpot;
-    state.browseFilters.ride_id = '';
-    renderBrowseSpotChips();
-    loadPublicRides();
+  // Tab 1 Search & Pulse
+  $('#browse-search').addEventListener('input', (e) => {
+    state.browseFilters.search = e.target.value;
+    renderPublicRides();
   });
   $('#pulse-banner').addEventListener('click', (e) => {
     const chip = e.target.closest('[data-pulse-spot]');
     if (!chip) return;
-    state.browseFilters.spot_code = chip.dataset.pulseSpot;
-    state.browseFilters.ride_id = '';
-    renderBrowseSpotChips();
-    loadPublicRides();
+    state.browseFilters.search = chip.textContent.trim();
+    $('#browse-search').value = state.browseFilters.search;
+    renderPublicRides();
   });
 
   // Delegated ride/request actions
@@ -1312,7 +1177,6 @@ function bindGlobalEvents() {
         request_type: $('#req-type').value || 'JOIN',
         party_size: Number($('#req-party-size').value) || 1,
         luggage_size: $('#req-luggage').value || 'SMALL',
-        drop_spot_code: $('#req-drop-spot').value || null,
       });
       closeModal('modal-request');
       showToast('Request sent');
@@ -1324,16 +1188,9 @@ function bindGlobalEvents() {
   });
 
   // Tab 2 controls
-  $$('input[name="visibility"]').forEach((r) => r.addEventListener('change', updateSubmitButtonLabel));
-  $('#post-spot').addEventListener('change', syncCustomDestinationUi);
-  $('#post-window-start').addEventListener('change', () => {
-    const startVal = $('#post-window-start').value;
-    const s = new Date(startVal);
-    if (!Number.isNaN(s.getTime())) {
-      $('#post-window-end').value = toDatetimeLocalValue(new Date(s.getTime() + 30 * 60000));
-      $('#post-is-sprint').value = 'false';
-      $$('[data-time-preset]').forEach((c) => c.classList.remove('active'));
-    }
+  $('#post-ride-time').addEventListener('change', () => {
+    $('#post-is-sprint').value = 'false';
+    $$('[data-time-preset]').forEach((c) => c.classList.remove('active'));
   });
   $('#post-time-presets').addEventListener('click', (e) => {
     const chip = e.target.closest('[data-time-preset]');

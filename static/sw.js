@@ -3,7 +3,7 @@
  * remain accessible even with weak signal at SSN Main Gate.
  */
 
-const CACHE_NAME = 'ridesync-shell-v7';
+const CACHE_NAME = 'ridesync-shell-v8';
 const SHELL_ASSETS = [
   '/',
   '/manifest.webmanifest',
@@ -84,18 +84,16 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  // Network-first for static JS/CSS so updates never mix new HTML with stale JS
   event.respondWith(
-    caches.match(request).then((cached) => {
-      const networkFetch = fetch(request)
-        .then((resp) => {
-          if (resp.ok) {
-            const copy = resp.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
-          }
-          return resp;
-        })
-        .catch(() => cached);
-      return cached || networkFetch;
-    })
+    fetch(request)
+      .then((resp) => {
+        if (resp.ok) {
+          const copy = resp.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+        }
+        return resp;
+      })
+      .catch(() => caches.match(request))
   );
 });

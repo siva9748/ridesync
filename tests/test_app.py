@@ -663,15 +663,31 @@ class CarpoolPWATestSuite(unittest.TestCase):
         self.assertEqual(root.headers.get("x-content-type-options"), "nosniff")
         self.assertEqual(root.headers.get("referrer-policy"), "no-referrer")
 
-        # SVG sprite present; removed UI elements absent
+        # SVG sprite present; removed UI elements absent; final touch-ups present
         self.assertIn('<symbol id="ico-pin"', root.text)
-        for gone in ("Fare Split", "UPI QR", "Ride Apps", "Back to Campus", "Own Car", "split.js"):
+        self.assertIn("Open Rides", root.text)
+        self.assertIn("Official SNUC college mail", root.text)
+        self.assertIn("My Rides", root.text)
+        self.assertIn('id="btn-profile"', root.text)
+        for gone in (
+            "Fare Split",
+            "UPI QR",
+            "Ride Apps",
+            "Back to Campus",
+            "Own Car",
+            "split.js",
+            "26150014",
+            "Private Beacon",
+            "Women-Only",
+            "Allow 1 en-route stop",
+            "My Stored Data",
+        ):
             self.assertNotIn(gone, root.text, gone)
 
         sw = client.get("/sw.js")
         self.assertEqual(sw.status_code, 200)
         self.assertEqual(sw.headers.get("service-worker-allowed"), "/")
-        self.assertIn("ridesync-shell-v7", sw.text)
+        self.assertIn("ridesync-shell-v8", sw.text)
         self.assertIn("helpers.js", sw.text)
 
         for asset in (
@@ -906,6 +922,25 @@ class CarpoolPWATestSuite(unittest.TestCase):
         self.assertEqual(b.delete("/api/me").status_code, 200)
         with self.db.connection() as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM user_actions WHERE user_id = ?", (b_id,)).fetchone()[0], 0)
+
+        # Simplified Post API: plain destination + single ride_time defaults to PUBLIC_BOARD
+        d = TestClient(self.app)
+        self.assertEqual(
+            d.post("/api/auth/login", json={"email": "arjun11223344@snuchennai.edu.in", "phone": "9666655555"}).status_code,
+            200,
+        )
+        self.assertEqual(
+            d.post("/api/auth/verify-location", json={"lat": 12.752, "lng": 80.1973, "accuracy": 25}).status_code,
+            200,
+        )
+        simple_post = d.post(
+            "/api/rides",
+            json={"destination": "Tambaram Station", "ride_time": ws},
+        )
+        self.assertEqual(simple_post.status_code, 201, simple_post.text)
+        created_ride = simple_post.json()["ride"]
+        self.assertEqual(created_ride["visibility"], "PUBLIC_BOARD")
+        self.assertEqual(created_ride["spot_short"], "Tambaram Station")
 
 
 if __name__ == "__main__":

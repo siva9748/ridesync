@@ -3,7 +3,7 @@
  * remain accessible even with weak signal at SSN Main Gate.
  */
 
-const CACHE_NAME = 'ridesync-shell-v16';
+const CACHE_NAME = 'ridesync-shell-v17';
 const SHELL_ASSETS = [
   '/',
   '/manifest.webmanifest',

@@ -340,6 +340,25 @@ class CarpoolPWATestSuite(unittest.TestCase):
         pub = c.get("/api/rides/public").json()
         self.assertIn("CUSTOM:t-nagar", [s["code"] for s in pub["custom_spots"]])
 
+        # A rider who already posted a different custom destination can still JOIN another custom-destination ride
+        host_mall = self._new_client("mallhost@snuchennai.edu.in", "MallHost")
+        r_mall = host_mall.post(
+            "/api/rides",
+            json={"visibility": "PUBLIC_BOARD", "destination": "Central Mall", "window_start": ws, "window_end": we},
+        )
+        self.assertEqual(r_mall.status_code, 201, r_mall.text)
+        mall_ride_id = r_mall.json()["ride"]["id"]
+
+        r_other = c.post(
+            "/api/rides",
+            json={"visibility": "PUBLIC_BOARD", "destination": "Marina mall", "window_start": ws, "window_end": we},
+        )
+        self.assertEqual(r_other.status_code, 201, r_other.text)
+
+        join_res = c.post(f"/api/rides/{mall_ride_id}/request", json={"request_type": "JOIN", "party_size": 1})
+        self.assertEqual(join_res.status_code, 201, join_res.text)
+        self.assertEqual(join_res.json()["request"]["requester_drop_spot"], "CUSTOM:central-mall")
+
     # ------------------------------------------------------------------
     # 4. Dual Visibility, Blind Radar, En-Route & Women-Only
     # ------------------------------------------------------------------

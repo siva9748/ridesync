@@ -669,14 +669,17 @@ async def create_join_request(request: Request) -> JSONResponse:
             if luggage_size not in VALID_LUGGAGE:
                 return json_error("Invalid luggage_size.", 400)
 
-            drop_spot = str(
-                body.get("drop_spot_code") or (my_ride["spot_code"] if my_ride else target["spot_code"])
-            ).strip()
+            if request_type == "JOIN":
+                drop_spot = str(body.get("drop_spot_code") or target["spot_code"]).strip()
+            else:
+                drop_spot = str(
+                    body.get("drop_spot_code") or (my_ride["spot_code"] if my_ride else target["spot_code"])
+                ).strip()
             if not is_custom_spot_code(drop_spot):
                 drop_spot = drop_spot.upper()
             if drop_spot != target["spot_code"]:
-                if drop_spot not in SPOTS_BY_CODE:
-                    return json_error("Invalid drop_spot_code.", 400)
+                if is_custom_spot_code(drop_spot) or drop_spot not in SPOTS_BY_CODE:
+                    return json_error("Drop destination must match this ride's destination.", 400)
                 if not (bool(target["allow_enroute"]) and spots_enroute_compatible(drop_spot, target["spot_code"])):
                     return json_error("This ride does not accept en-route stops for that spot.", 400)
 
